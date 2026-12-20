@@ -314,8 +314,15 @@ def quant_linear(x: torch.Tensor, w_raw: torch.Tensor, info: GGUFTensorInfo, out
     if 2 <= m <= 8 and lib is not None and _SMALL_M_FN is not None and x_2d.is_cuda and w_raw.is_cuda and t in _GEMV_FNS:
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
+        # small_m_gemm_f16_kernel<TM> reads TM rows (2, 4, or 8) unconditionally; pad X when m < TM
+        tm = 2 if m <= 2 else (4 if m <= 4 else 8)
+        if m < tm:
+            x_in = torch.zeros((tm, cols), dtype=torch.float16, device=x_2d.device)
+            x_in[:m].copy_(x_2d)
+        else:
+            x_in = x_2d
         y = out.reshape(m, rows) if out is not None else torch.empty((m, rows), dtype=torch.float16, device=x_2d.device)
-        _SMALL_M_FN(w_raw.data_ptr(), x_2d.data_ptr(), y.data_ptr(), m, rows, cols, t, torch.cuda.current_stream().cuda_stream)
+        _SMALL_M_FN(w_raw.data_ptr(), x_in.data_ptr(), y.data_ptr(), m, rows, cols, t, torch.cuda.current_stream().cuda_stream)
         return y.view(*orig_shape[:-1], rows)
 
     w_fp16 = cuda_dequantize_f16(w_raw, info)

@@ -186,14 +186,10 @@ class Qwen3ExpertTierStore:
 
         # Dedicated 2-bank non-evicting Lookahead Scratch Ring (allocated ONLY when enable_lookahead=True)
         self._lookahead_slot_count = max(1, min(4, lookahead_k)) if enable_lookahead else 0
-        self._lookahead_banks: List[List[ExpertRawTriple]] = (
-            [
-                [tuple(torch.empty(sz, dtype=torch.uint8, device=self.device) for sz in self.max_sig) for _ in range(self._lookahead_slot_count)],
-                [tuple(torch.empty(sz, dtype=torch.uint8, device=self.device) for sz in self.max_sig) for _ in range(self._lookahead_slot_count)],
-            ]
-            if enable_lookahead else []
-        )
+        self._lookahead_banks: List[List[ExpertRawTriple]] = []
         self._lookahead_map: Dict[ExpertKey, Tuple[ExpertRawTriple, Optional[torch.cuda.Event]]] = {}
+        if enable_lookahead:
+            self.ensure_lookahead_banks()
 
         self.step_counter = 0
         self.access_freq: Dict[ExpertKey, int] = defaultdict(int)
@@ -410,8 +406,23 @@ class Qwen3ExpertTierStore:
             self._release_gpu_slot(victim[0], gpu_w)
             self.stats["evictions_hot_to_warm"] += 1
 
+    def ensure_lookahead_banks(self):
+        """Lazily allocate the 2-bank lookahead scratch ring when lookahead is toggled on at runtime."""
+        if self._lookahead_banks:
+            return
+        slot_count = max(1, min(4, self.lookahead_k))
+        self._lookahead_slot_count = slot_count
+        self._lookahead_banks = [
+            [tuple(torch.empty(sz, dtype=torch.uint8, device=self.device) for sz in self.max_sig) for _ in range(slot_count)],
+            [tuple(torch.empty(sz, dtype=torch.uint8, device=self.device) for sz in self.max_sig) for _ in range(slot_count)],
+        ]
+
     def record_and_prefetch(self, layer_idx: int, prev_experts: Optional[List[int]], curr_experts: List[int], is_decode: bool = True):
         if not is_decode or not self.enable_lookahead:
+            return
+        if not self._lookahead_banks:
+            self.ensure_lookahead_banks()
+        if not self._lookahead_banks:
             return
         if prev_experts is not None and layer_idx > 0:
             tbl = self.transitions[layer_idx - 1]

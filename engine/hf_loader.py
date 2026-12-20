@@ -10,7 +10,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 # Disable hf-xet by default because it can stall on Windows without feedback
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -46,7 +46,7 @@ def load_tiered_olmoe(
     dtype: torch.dtype = torch.bfloat16,
     enable_lookahead: bool = True,
     prewarm: bool = True,
-) -> Tuple[OlmoeEngineModel, MultiLayerTieredStore, Tokenizer, OlmoeModelConfig]:
+) -> Tuple[OlmoeEngineModel, MultiLayerTieredStore, Any, OlmoeModelConfig]:
     """
     Loads an OLMoE model into the 3-Tier Engine without ever putting all experts into RAM/VRAM.
     """
@@ -63,6 +63,8 @@ def load_tiered_olmoe(
 
     model_cfg = OlmoeModelConfig.from_dict(raw_cfg, dtype=dtype)
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    if hasattr(tokenizer, "compile"):
+        tokenizer = tokenizer.compile()
 
     # Locate weight shards
     index_path = Path(hf_hub_download(model_id, "model.safetensors.index.json"))

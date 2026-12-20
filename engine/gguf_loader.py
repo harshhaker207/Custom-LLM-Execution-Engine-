@@ -385,7 +385,7 @@ class GGUFMmapFile:
         raw = self.read_tensor_bytes(name, pin_memory=(device == "cuda")).to(device, non_blocking=(device == "cuda"))
         return dequantize_tensor(raw, info, dtype=dtype)
 
-    def build_tokenizer(self) -> Tokenizer:
+    def build_tokenizer(self) -> Any:
         """Constructs a Rust BPE Tokenizer directly from GGUF embedded vocab, merges, and pre-tokenizer metadata."""
         tokens: List[str] = self.metadata["tokenizer.ggml.tokens"]
         merges_raw: List[str] = self.metadata["tokenizer.ggml.merges"]
@@ -395,21 +395,33 @@ class GGUFMmapFile:
         vocab = {tok: idx for idx, tok in enumerate(tokens)}
         merges = [tuple(m.split(" ", 1)) for m in merges_raw]
 
-        tok = Tokenizer(models.BPE(vocab=vocab, merges=merges))
-        if "qwen" in pre_kind:
-            pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-            tok.pre_tokenizer = pre_tokenizers.Sequence([
-                pre_tokenizers.Split(Regex(pat), behavior="isolated", invert=False),
-                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-            ])
-        elif "llama" in pre_kind:
-            pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-            tok.pre_tokenizer = pre_tokenizers.Sequence([
-                pre_tokenizers.Split(Regex(pat), behavior="isolated", invert=False),
-                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-            ])
+        qwen_pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        llama_pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        gpt2_pat = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+
+        if hasattr(pre_tokenizers, "ByteLevel"):
+            tok = Tokenizer(models.BPE(vocab=vocab, merges=merges))
+            if "qwen" in pre_kind:
+                tok.pre_tokenizer = pre_tokenizers.Sequence([
+                    pre_tokenizers.Split(Regex(qwen_pat), behavior="isolated", invert=False),
+                    pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+                ])
+            elif "llama" in pre_kind:
+                tok.pre_tokenizer = pre_tokenizers.Sequence([
+                    pre_tokenizers.Split(Regex(llama_pat), behavior="isolated", invert=False),
+                    pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+                ])
+            else:
+                tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
         else:
-            tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+            tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_level=True))
+            if "qwen" in pre_kind:
+                pat = qwen_pat
+            elif "llama" in pre_kind:
+                pat = llama_pat
+            else:
+                pat = gpt2_pat
+            tok.pre_tokenizer = pre_tokenizers.Split(Regex(pat), behavior="isolated", invert=False)
         tok.decoder = decoders.ByteLevel()
 
         # Register control/special tokens (token_type == 3 in GGUF)
@@ -425,6 +437,8 @@ class GGUFMmapFile:
 
         if special_tokens:
             tok.add_special_tokens(special_tokens)
+        if hasattr(tok, "compile"):
+            return tok.compile()
         return tok
 
     def close(self):

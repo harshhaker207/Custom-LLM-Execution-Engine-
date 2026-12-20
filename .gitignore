@@ -18,8 +18,19 @@ __pycache__/
 models_gguf/
 *.gguf
 *.gguf.part
+*.part.json
+*.part.url
 
-# Runtime caches, profiles, memory & logs
+# Downloaded local runtime binaries (e.g. llama.cpp)
+bin/
+
+# Runtime caches, browser profile, chats, prefs, attachments, memory & logs
+.app_profile/
+attachments/
+chat_history.json
+chat_history.json.bak
+ui_prefs.json
+ui_prefs.json.bak
 storage_cold_pool/
 expert_profiles.json
 user_memory.json

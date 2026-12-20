@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local MoE Studio — Qwen3-30B-A3B</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236366f1'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M32 10L37.6 26.4L54 32L37.6 37.6L32 54L26.4 37.6L10 32L26.4 26.4Z' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <!-- Fixed top: Brand + status + New Chat + Search -->
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-left">
+            <div class="brand-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z"/>
+              </svg>
+            </div>
+            <div>
+              <div class="brand-title">Local MoE Studio</div>
+              <div class="brand-sub">3-Tier Demand Engine</div>
+            </div>
+          </div>
+          <span class="status-pill loading" id="statusPill">
+            <span class="status-dot"></span>
+            <span id="statusText">loading</span>
+          </span>
+        </div>
+
+        <button class="btn-new-chat" id="newChatBtn" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          New Chat
+        </button>
+
+        <div class="chat-search-wrap">
+          <span class="chat-search-icon" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+          </span>
+          <input class="chat-search-input" id="chatSearchInput" type="search" placeholder="Search chats..." aria-label="Search chats" />
+          <button class="chat-search-clear" id="chatSearchClearBtn" type="button" title="Clear search" aria-label="Clear search">&times;</button>
+        </div>
+      </div>
+
+      <!-- Flex-grow middle: Recent Chats grouped by date -->
+      <div class="sidebar-chats-section">
+        <div class="sidebar-section-head">
+          <span>Recent Chats</span>
+          <span id="recentChatsCount" style="font-family:var(--font-mono);">0</span>
+        </div>
+        <div class="chat-list" id="recentChatsList">
+          <div class="mem-empty" style="padding:4px 6px;">No recent chats yet.</div>
+        </div>
+      </div>
+
+      <!-- Bottom compact ~40px health strip + collapsed drawer -->
+      <div class="sidebar-bottom" id="sidebarBottom">
+        <div class="health-drawer" id="healthDrawer">
+          <div class="drawer-tabs" role="tablist" aria-label="Sidebar tools">
+            <button class="drawer-tab active" data-drawer-tab="memory" type="button" role="tab" aria-selected="true">Memory</button>
+            <button class="drawer-tab" data-drawer-tab="params" type="button" role="tab" aria-selected="false">Parameters</button>
+            <button class="drawer-tab" data-drawer-tab="speed" type="button" role="tab" aria-selected="false">Speed History</button>
+          </div>
+          <div class="drawer-body">
+            <!-- Drawer Tab: Long-Term Memory -->
+            <div class="drawer-pane active" id="drawer-memory">
+              <div class="panel-head">
+                <span>Long-Term Memory</span>
+                <button class="btn-link" id="clearMemBtn" type="button">Clear all</button>
+              </div>
+              <div class="mem-list" id="memList">
+                <div class="mem-empty">No saved memories yet.</div>
+              </div>
+              <form class="mem-form" id="memForm">
+                <input class="mem-input" id="memInput" type="text" placeholder="Remember a fact..." aria-label="Remember a fact" />
+                <button class="btn-mini" type="submit">Add</button>
+              </form>
+            </div>
+
+            <!-- Drawer Tab: Parameters -->
+            <div class="drawer-pane" id="drawer-params">
+              <div class="panel-head"><span>Reply Style</span></div>
+              <div class="param-presets" id="paramPresetGrid">
+                <button class="param-preset-btn" data-param-preset="precise" type="button">Precise</button>
+                <button class="param-preset-btn active" data-param-preset="balanced" type="button">Balanced</button>
+                <button class="param-preset-btn" data-param-preset="creative" type="button">Creative</button>
+              </div>
+              <div class="param-group">
+                <div class="param-label">
+                  <span>Max Reply Length</span>
+                  <span class="param-val" id="maxTokensVal">300</span>
+                </div>
+                <input type="range" id="maxTokensRange" min="32" max="2048" step="16" value="300" aria-label="Max Reply Length" />
+              </div>
+              <div class="param-group">
+                <div class="param-label">
+                  <span>Creativity</span>
+                  <span class="param-val" id="tempVal">0.70</span>
+                </div>
+                <input type="range" id="tempRange" min="0" max="1.5" step="0.05" value="0.7" aria-label="Creativity" />
+              </div>
+            </div>
+
+            <!-- Drawer Tab: Speed History & 3-Tier Memory -->
+            <div class="drawer-pane" id="drawer-speed">
+              <div class="panel-head">
+                <span>3-Tier Memory</span>
+                <span id="totalExpertsLabel" style="font-family:var(--font-mono);">—</span>
+              </div>
+              <div class="tier-bar" title="Hot VRAM / Warm RAM / Cold SSD experts">
+                <div class="tier-seg-hot" id="segHot" style="width:0%"></div>
+                <div class="tier-seg-warm" id="segWarm" style="width:0%"></div>
+                <div class="tier-seg-cold" id="segCold" style="width:100%"></div>
+              </div>
+              <div class="tier-legend">
+                <div class="tier-row">
+                  <span class="tier-label"><span class="dot dot-hot"></span>Hot VRAM</span>
+                  <span id="hotStat">0 (0 MB)</span>
+                </div>
+                <div class="tier-row">
+                  <span class="tier-label"><span class="dot dot-warm"></span>Warm RAM</span>
+                  <span id="warmStat">0 (0 MB)</span>
+                </div>
+                <div class="tier-row">
+                  <span class="tier-label"><span class="dot dot-cold"></span>Cold SSD</span>
+                  <span id="coldStat">0 (0 MB)</span>
+                </div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-top">
+                  <span>GPU VRAM</span>
+                  <span id="vramStat">— / — GB</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="vramBar"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-top">
+                  <span>Context Window</span>
+                  <span id="ctxStat">0 / 3500 tok</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="ctxBar"></div></div>
+              </div>
+              <details class="advanced-details">
+                <summary>Advanced: Learned Profiles</summary>
+                <div class="advanced-body">
+                  <div class="profile-wrap" id="profileWrap">
+                    <span class="mem-empty">No learned profiles yet.</span>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <button class="health-strip" id="healthStripBtn" type="button" aria-expanded="false" aria-controls="healthDrawer" title="Toggle Memory, Parameters &amp; Speed History">
+          <span class="health-strip-metrics">
+            <span id="stripVram">VRAM —</span>
+            <span class="health-strip-sep">&middot;</span>
+            <span id="stripRam">RAM —</span>
+            <span class="health-strip-sep">&middot;</span>
+            <span id="stripCtx">Ctx 0</span>
+          </span>
+          <span class="health-strip-chevron" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="18 15 12 9 6 15"/>
+            </svg>
+          </span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Chat Workspace -->
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="toggleSidebarBtn" title="Toggle sidebar" type="button" aria-label="Toggle sidebar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+          <div class="model-switcher-wrap" id="modelSwitcherWrap">
+            <button class="model-badge" id="modelBadgeBtn" type="button" title="Click to switch or install models" aria-haspopup="true" aria-expanded="false">
+              <span id="modelNameBadge">Qwen3-30B-A3B</span>
+              <span class="device-tag" id="deviceBadge">CUDA</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div class="model-switcher-menu" id="modelSwitcherMenu">
+              <div style="padding:4px 8px; font-size:11px; color:var(--text-muted); font-weight:700; text-transform:uppercase;">Installed Models</div>
+              <div id="quickModelList" style="display:flex; flex-direction:column; gap:2px;"></div>
+              <div style="border-top:1px solid var(--border); margin:4px 0;"></div>
+              <button class="model-switcher-item" id="quickBrowseModelsBtn" type="button" style="color:#a5b4fc; font-weight:600;">
+                <span>+ Search &amp; Install from HuggingFace...</span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="mini-dl-pill" id="miniDlPill" type="button" title="Open model download manager">
+            <span id="miniDlText">0%</span>
+          </button>
+          <span class="speed-pill" id="liveSpeedBadge">Ready</span>
+          <button class="icon-btn" id="openSettingsBtn" title="Settings &amp; Models" type="button" aria-label="Settings and Models">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Dedicated screen-reader announcement region updated ONLY on phase transitions -->
+      <div class="sr-only" id="phaseAnnouncer" aria-live="polite" aria-atomic="true"></div>
+
+      <div class="chat-scroll" id="chatScroll">
+        <div class="chat-container" id="chatContainer">
+          <div class="welcome" id="welcomeView">
+            <div class="welcome-orb">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z"/>
+              </svg>
+            </div>
+            <h1 id="welcomeHeading">What can I help you build?</h1>
+            <p id="welcomeSub">
+              Running locally on your 3-Tier MoE Engine (Hot VRAM &harr; Warm RAM &harr; Cold SSD) with persistent memory and CPU expert planning.
+            </p>
+
+            <!-- First-run empty state when 0 models installed -->
+            <div class="first-run-card" id="firstRunCard">
+              <div class="first-run-title">Get started in 2 steps</div>
+              <div class="first-run-steps">
+                <div class="first-run-step">
+                  <span class="step-num">1</span>
+                  <span>Pick a recommended preset sized for your laptop (safe to pause and resume anytime).</span>
+                </div>
+                <div class="first-run-step">
+                  <span class="step-num">2</span>
+                  <span>Once the download finishes and verifies, click <strong>Load</strong> to start chatting 100% offline.</span>
+                </div>
+              </div>
+              <div style="display:flex; justify-content:flex-end;">
+                <button class="btn-primary" id="firstRunDownloadBtn" type="button">Download Recommended Model</button>
+              </div>
+            </div>
+
+            <div class="starter-grid" id="starterGrid">
+              <button class="starter-card" type="button" data-prompt="Explain how a Mixture-of-Experts model routes tokens in simple terms.">
+                <div class="starter-title">Explain MoE Routing</div>
+                <div class="starter-desc">How sparse experts work in simple terms</div>
+              </button>
+              <button class="starter-card" type="button" data-prompt="Write a clean Python function to benchmark memory bandwidth with error handling.">
+                <div class="starter-title">Write Python Code</div>
+                <div class="starter-desc">Clean code with markdown syntax blocks</div>
+              </button>
+              <button class="starter-card" type="button" data-prompt="Give me 5 creative project ideas for an offline local AI assistant.">
+                <div class="starter-title">Brainstorm Ideas</div>
+                <div class="starter-desc">Offline local assistant workflows</div>
+              </button>
+              <button class="starter-card" type="button" data-prompt="Help me debug a slow SQL query with a large join table.">
+                <div class="starter-title">Debug &amp; Optimize</div>
+                <div class="starter-desc">Step-by-step performance diagnosis</div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <button class="jump-bottom-btn" id="jumpBottomBtn" type="button">&darr; New text</button>
+
+      <div class="composer-wrap">
+        <div class="composer-inner" id="composerBox">
+          <div class="vision-warn-bar" id="visionWarnBar" role="alert">
+            <span id="visionWarnText">This model is text-only and cannot see photos.</span>
+            <div style="display:flex; gap:6px; flex-shrink:0;">
+              <button class="action-pill-btn primary" id="visionWarnSwitchBtn" type="button" style="display:none; padding:3px 10px; font-size:11.5px;">Switch to Vision</button>
+              <button class="vision-warn-remove" id="visionWarnRemoveBtn" type="button">Remove photo</button>
+            </div>
+          </div>
+          <div class="attach-strip" id="attachStrip"></div>
+          <div class="composer-row">
+            <div class="attach-wrap" id="attachWrap">
+              <button class="attach-btn" id="attachBtn" type="button" title="Attach files or folder" aria-haspopup="true" aria-expanded="false" aria-label="Attach files or folder">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+                  <path d="M12 5v14M5 12h14"/>
+                </svg>
+              </button>
+              <div class="attach-menu" id="attachMenu" role="menu">
+                <button class="attach-menu-item" id="pickFilesBtn" type="button" role="menuitem">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                  </svg>
+                  <span>Files</span>
+                </button>
+                <button class="attach-menu-item" id="pickFolderBtn" type="button" role="menuitem">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                  </svg>
+                  <span>Folder</span>
+                </button>
+              </div>
+              <input type="file" id="filePicker" multiple hidden />
+              <input type="file" id="folderPicker" webkitdirectory directory multiple hidden />
+            </div>
+            <textarea id="promptInput" rows="1" placeholder="Message Local MoE Studio... (Enter to send, Shift+Enter for new line)"></textarea>
+            <button class="send-btn" id="sendBtn" type="button" title="Send message" aria-label="Send message" disabled>
+              <svg id="sendIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14M12 5l7 7-7 7"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="composer-hint">
+          <span id="composerStatus">Initializing 3-Tier Engine...</span>
+          <span>100% Local &bull; Zero Cloud</span>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title" id="settingsTitle">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          Studio Settings
+        </div>
+        <button class="icon-btn" id="closeSettingsBtn" type="button" title="Close" aria-label="Close settings">&times;</button>
+      </div>
+      <div class="modal-tabs" role="tablist">
+        <button class="modal-tab active" data-tab="features" type="button" role="tab" aria-selected="true">Features &amp; Chat</button>
+        <button class="modal-tab" data-tab="optimize" type="button" role="tab" aria-selected="false">Auto-Optimization</button>
+        <button class="modal-tab" data-tab="models" type="button" role="tab" aria-selected="false">Install &amp; Models</button>
+      </div>
+      <div class="modal-body" id="settingsModalBody">
+        <!-- Tab 1: Features & Chat -->
+        <div class="tab-pane active" id="tab-features">
+          <div class="setting-card">
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Show CPU Planner Banner</div>
+                <div class="setting-sub">Display intent routing &amp; staged expert counts above replies</div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="optShowPlanner" />
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Show Reply Telemetry</div>
+                <div class="setting-sub">Display tok/s, prefill latency, and 3-tier hit breakdown</div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="optShowTelemetry" />
+            </div>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-label">Sampling &amp; System Prompt</div>
+            <div class="field-grid">
+              <div>
+                <div class="setting-sub">Top-P (0.05 - 1.0)</div>
+                <input class="field-input" type="number" id="setTopP" min="0.05" max="1" step="0.05" value="0.8" />
+              </div>
+              <div>
+                <div class="setting-sub">Top-K (0 - 200)</div>
+                <input class="field-input" type="number" id="setTopK" min="0" max="200" step="1" value="20" />
+              </div>
+              <div>
+                <div class="setting-sub">Repetition Penalty (1.0 - 2.0)</div>
+                <input class="field-input" type="number" id="setRepPen" min="1" max="2" step="0.05" value="1.05" />
+              </div>
+            </div>
+            <div>
+              <div class="setting-sub" style="margin-bottom:4px;">Base System Prompt</div>
+              <textarea class="field-textarea" id="setSystemPrompt" rows="2">You are a helpful AI assistant.</textarea>
+            </div>
+            <div style="display:flex; justify-content:flex-end;">
+              <button class="btn-primary" id="saveFeaturesBtn" type="button">Save Settings</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Auto-Optimization -->
+        <div class="tab-pane" id="tab-optimize">
+          <div class="setting-card">
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Auto-Optimize 3-Tier Memory</div>
+                <div class="setting-sub">Automatically size Hot VRAM &amp; Warm RAM from live free hardware</div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="setAutoOpt" checked />
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Lookahead Expert Prefetch</div>
+                <div class="setting-sub">Async prefetch predicted next-layer experts during decode</div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="setLookahead" checked />
+            </div>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-label">Optimization Profile</div>
+            <div class="preset-grid" id="presetGrid">
+              <button class="preset-btn active" data-preset="balanced" type="button">
+                <div class="preset-name">Balanced</div>
+                <div class="preset-desc">0.65 GB VRAM / 1.0 GB RAM free</div>
+              </button>
+              <button class="preset-btn" data-preset="max_speed" type="button">
+                <div class="preset-name">Max Speed</div>
+                <div class="preset-desc">0.40 GB VRAM / 0.65 GB RAM free</div>
+              </button>
+              <button class="preset-btn" data-preset="low_memory" type="button">
+                <div class="preset-name">Low Memory</div>
+                <div class="preset-desc">1.15 GB VRAM / 2.0 GB RAM free</div>
+              </button>
+            </div>
+            <div class="field-grid" id="manualCapsGrid">
+              <div>
+                <div class="setting-sub">Max Hot VRAM Experts (optional)</div>
+                <input class="field-input" type="number" id="setHotCap" placeholder="Auto" min="8" />
+              </div>
+              <div>
+                <div class="setting-sub">Max Warm RAM Experts (optional)</div>
+                <input class="field-input" type="number" id="setWarmCap" placeholder="Auto" min="0" />
+              </div>
+            </div>
+            <div class="setting-sub" id="optRecommendInfo">Recommended budgets: —</div>
+            <div style="display:flex; justify-content:flex-end;">
+              <button class="btn-primary" id="saveOptBtn" type="button">Apply Optimization</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Install & Models -->
+        <div class="tab-pane" id="tab-models">
+          <div class="dl-bar-wrap" id="dlBarWrap">
+            <div class="setting-row">
+              <div style="min-width:0; flex:1;">
+                <div class="setting-label" id="dlTitle">Downloading...</div>
+                <div class="setting-sub" id="dlMeta" style="margin-top:2px; font-family:var(--font-mono);">0%</div>
+              </div>
+              <div style="display:flex; gap:6px; flex-shrink:0;">
+                <button class="dl-icon-btn" id="dlCancelBtn" type="button" title="Pause download">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+                  Pause
+                </button>
+                <button class="dl-icon-btn primary" id="dlResumeBtn" type="button" style="display:none;" title="Resume download">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+                  Resume
+                </button>
+                <button class="dl-icon-btn danger" id="dlDeleteBtn" type="button" style="display:none;" title="Delete incomplete download" aria-label="Delete incomplete download">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="meter-track"><div class="meter-fill" id="dlBarFill"></div></div>
+            <div class="dl-card-note" id="dlCardNote" style="display:none;"></div>
+            <div class="inline-confirm" id="dlDeleteConfirm" style="display:none;">
+              <span id="dlDeleteConfirmText">Delete partial download?</span>
+              <div style="display:flex; gap:6px; flex-shrink:0;">
+                <button class="dl-icon-btn" id="dlDeleteNoBtn" type="button">Cancel</button>
+                <button class="dl-icon-btn danger" id="dlDeleteYesBtn" type="button">Delete</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Recommended Laptop Presets placed ABOVE Search HuggingFace -->
+          <div class="setting-card" id="recommendedPresetsCard">
+            <div class="setting-label">Recommended Laptop Presets (Qwen3-30B-A3B)</div>
+            <div id="catalogModelsList" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-row">
+              <div class="setting-label">Search HuggingFace GGUF Models</div>
+              <select class="field-input" id="laptopTierSelect" style="width:auto; padding:4px 8px; font-size:11.5px;">
+                <option value="auto">Auto (This Laptop)</option>
+                <option value="light">Light Laptop (8 GB RAM)</option>
+                <option value="mid">Mid Laptop (4 GB VRAM + 16 GB RAM)</option>
+                <option value="pro">Pro Laptop (8+ GB VRAM + 32 GB RAM)</option>
+              </select>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <input class="field-input" id="hfSearchInput" type="text" placeholder="Search HuggingFace (e.g. Qwen3-30B-A3B, Llama-3.2, Qwen2.5-VL)..." value="Qwen3-30B-A3B" />
+              <button class="btn-primary" id="hfSearchBtn" type="button">Search</button>
+            </div>
+            <div id="hfSearchResults" style="display:flex; flex-direction:column; gap:8px; max-height:220px; overflow-y:auto;"></div>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-row" style="gap:8px; flex-wrap:wrap;">
+              <div class="setting-label">Installed Models (models_gguf)</div>
+              <div class="disk-free-banner" id="diskFreeBanner">Free disk: —</div>
+            </div>
+            <div id="installedModelsList" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+
+          <details class="advanced-details">
+            <summary>Advanced: Custom GGUF URL</summary>
+            <div class="advanced-body">
+              <div style="display:flex; gap:8px;">
+                <input class="field-input" id="customModelUrl" type="text" placeholder="https://huggingface.co/.../model.gguf" />
+                <button class="btn-primary" id="installCustomBtn" type="button">Install</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Size Photo Lightbox -->
+  <div class="lightbox-backdrop" id="imageLightbox">
+    <img class="lightbox-img" id="lightboxImg" alt="Full preview" />
+  </div>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
