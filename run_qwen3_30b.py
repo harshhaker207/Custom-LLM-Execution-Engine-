@@ -21,11 +21,29 @@ from engine.shared_utils import StreamingTextDecoder
 DEFAULT_30B_DIR = Path("models_gguf")
 
 
+_QUANT_PRIORITY = (
+    "Q3_K_M",
+    "Q4_K_M",
+    "Q4_K_S",
+    "Q5_K_M",
+    "Q6_K",
+    "Q3_K_L",
+    "Q3_K_S",
+    "Q2_K",
+)
+
+
 def find_30b_gguf() -> Path:
     if DEFAULT_30B_DIR.exists():
-        matches = sorted(DEFAULT_30B_DIR.glob("Qwen3-30B-A3B-*.gguf"))
+        matches = list(DEFAULT_30B_DIR.glob("Qwen3-30B-A3B-*.gguf"))
         if matches:
-            return matches[0]
+            def _rank(p: Path):
+                name_up = p.name.upper()
+                for idx, q in enumerate(_QUANT_PRIORITY):
+                    if q in name_up:
+                        return (idx, p.name)
+                return (len(_QUANT_PRIORITY), p.name)
+            return sorted(matches, key=_rank)[0]
     return DEFAULT_30B_DIR / "Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf"
 
 

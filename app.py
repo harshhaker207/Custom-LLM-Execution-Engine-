@@ -48,6 +48,11 @@ CHAT_HISTORY_PATH = ROOT_DIR / "chat_history.json"
 UI_PREFS_PATH = ROOT_DIR / "ui_prefs.json"
 MAX_CONTEXT_TOKENS = 3500
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_TTS_TEXT_CHARS = 4000
+ALLOWED_AUDIO_EXTS = {".wav", ".webm", ".ogg", ".mp3", ".m4a"}
+ALLOWED_VOICE_STT_MODELS = ("tiny.en", "base.en", "medium.en")
+ALLOWED_VOICE_TTS_BACKENDS = ("auto", "kokoro", "piper", "pyttsx3", "browser")
 
 ALLOWED_ATTACHMENT_EXTS = {
     ".png": "image/png",
@@ -96,6 +101,7 @@ CSP_POLICY = (
     "script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
+    "media-src 'self' blob: data:; "
     "connect-src 'self'; "
     "object-src 'none'; "
     "base-uri 'self'"
@@ -731,7 +737,8 @@ class EngineState:
         self.args = args
         self.gguf_path = Path(args.gguf)
         self.model_name = self.gguf_path.stem
-        self.memory = LongTermMemory(Path(args.memory_file))
+        self.memory_dir = Path(args.memory_file).parent / "chat_memories"
+        self.memory = LongTermMemory(path=None)
         self.chat_history = ChatHistoryStore(CHAT_HISTORY_PATH)
         self.active_chat_id: Optional[str] = None
         self.loaded_chat_context: str = ""
@@ -790,6 +797,17 @@ class EngineState:
         self.sidebar_collapsed: bool = False
         self.default_max_tokens: int = 300
         self.default_temperature: float = 0.7
+        # Voice / Call defaults (CPU-only optional engine; saved in ui_prefs.json)
+        self._voice_engine = None
+        self._voice_engine_lock = threading.Lock()
+        self._voice_engine_error: Optional[str] = None
+        self.voice_stt_model: str = "base.en"
+        self.voice_tts_backend: str = "auto"
+        self.voice_tts_voice: str = ""
+        self.voice_tts_speed: float = 1.0
+        self.voice_auto_send: bool = True
+        self.voice_barge_in: bool = True
+        self.voice_silence_ms: int = 1100
         self._load_ui_prefs()
 
         # Model installer state
@@ -977,6 +995,20 @@ class EngineState:
                 self.repetition_penalty = max(1.0, min(2.0, float(data["repetition_penalty"])))
             if "system_prompt" in data and str(data["system_prompt"]).strip():
                 self.system_prompt = str(data["system_prompt"]).strip()
+            if "voice_stt_model" in data and str(data["voice_stt_model"]).strip() in ALLOWED_VOICE_STT_MODELS:
+                self.voice_stt_model = str(data["voice_stt_model"]).strip()
+            if "voice_tts_backend" in data and str(data["voice_tts_backend"]).strip().lower() in ALLOWED_VOICE_TTS_BACKENDS:
+                self.voice_tts_backend = str(data["voice_tts_backend"]).strip().lower()
+            if "voice_tts_voice" in data:
+                self.voice_tts_voice = str(data["voice_tts_voice"] or "").strip()[:200]
+            if "voice_tts_speed" in data:
+                self.voice_tts_speed = max(0.5, min(2.0, float(data["voice_tts_speed"])))
+            if "voice_auto_send" in data:
+                self.voice_auto_send = bool(data["voice_auto_send"])
+            if "voice_barge_in" in data:
+                self.voice_barge_in = bool(data["voice_barge_in"])
+            if "voice_silence_ms" in data:
+                self.voice_silence_ms = max(400, min(4000, int(data["voice_silence_ms"])))
         except Exception:
             pass
 
@@ -995,10 +1027,87 @@ class EngineState:
                 "top_k": self.top_k,
                 "repetition_penalty": self.repetition_penalty,
                 "system_prompt": self.system_prompt,
+                "voice_stt_model": self.voice_stt_model,
+                "voice_tts_backend": self.voice_tts_backend,
+                "voice_tts_voice": self.voice_tts_voice,
+                "voice_tts_speed": self.voice_tts_speed,
+                "voice_auto_send": self.voice_auto_send,
+                "voice_barge_in": self.voice_barge_in,
+                "voice_silence_ms": self.voice_silence_ms,
             }
             _atomic_write_json(self.ui_prefs_path, payload, keep_bak=True)
         except Exception:
             pass
+
+    def get_voice_engine(self) -> Tuple[Optional[Any], Optional[str]]:
+        if self._voice_engine is not None:
+            return self._voice_engine, None
+        with self._voice_engine_lock:
+            if self._voice_engine is not None:
+                return self._voice_engine, None
+            try:
+                from engine.voice_engine import VoiceEngine
+                self._voice_engine = VoiceEngine()
+                self._voice_engine_error = None
+                return self._voice_engine, None
+            except Exception as exc:
+                self._voice_engine_error = f"{type(exc).__name__}: {exc}"
+                return None, self._voice_engine_error
+
+    def get_voice_settings(self) -> Dict[str, Any]:
+        return {
+            "voice_stt_model": self.voice_stt_model,
+            "voice_tts_backend": self.voice_tts_backend,
+            "voice_tts_voice": self.voice_tts_voice,
+            "voice_tts_speed": self.voice_tts_speed,
+            "voice_auto_send": self.voice_auto_send,
+            "voice_barge_in": self.voice_barge_in,
+            "voice_silence_ms": self.voice_silence_ms,
+        }
+
+    def get_voice_status_payload(self) -> Dict[str, Any]:
+        eng, err = self.get_voice_engine()
+        if eng is None:
+            return {
+                "ok": True,
+                "status": {
+                    "installed": False,
+                    "faster_whisper": False,
+                    "kokoro_onnx": False,
+                    "piper": False,
+                    "pyttsx3": False,
+                    "soundfile": False,
+                    "whisper_models": list(ALLOWED_VOICE_STT_MODELS),
+                    "loaded_whisper_model": None,
+                    "kokoro_ready": False,
+                    "piper_ready": False,
+                    "recommended_tts_backend": "browser",
+                    "notes": [f"Voice engine unavailable: {err or 'not installed'}"],
+                },
+                "settings": self.get_voice_settings(),
+            }
+        try:
+            status = eng.get_status()
+        except Exception as exc:
+            status = {
+                "installed": False,
+                "faster_whisper": False,
+                "kokoro_onnx": False,
+                "piper": False,
+                "pyttsx3": False,
+                "soundfile": False,
+                "whisper_models": list(ALLOWED_VOICE_STT_MODELS),
+                "loaded_whisper_model": None,
+                "kokoro_ready": False,
+                "piper_ready": False,
+                "recommended_tts_backend": "browser",
+                "notes": [f"Voice status error: {exc}"],
+            }
+        return {
+            "ok": True,
+            "status": status,
+            "settings": self.get_voice_settings(),
+        }
 
     def _read_part_meta(self, part_path: Path) -> Dict[str, Any]:
         base_name = part_path.name[:-5]
@@ -1515,6 +1624,7 @@ class EngineState:
             stopped=stopped,
         )
         self.active_chat_id = saved_chat["id"]
+        self._bind_active_chat_memory(saved_chat["id"])
         self._bump_status_version()
         _emit({
             "type": "done",
@@ -1703,6 +1813,7 @@ class EngineState:
             stopped=stopped,
         )
         self.active_chat_id = saved_chat["id"]
+        self._bind_active_chat_memory(saved_chat["id"])
         self._bump_status_version()
         _emit({
             "type": "done",
@@ -1931,6 +2042,7 @@ class EngineState:
                 stopped=stopped,
             )
             self.active_chat_id = saved_chat["id"]
+            self._bind_active_chat_memory(saved_chat["id"])
             self._bump_status_version()
 
             _emit({
@@ -2050,8 +2162,18 @@ class EngineState:
             "profiles": profiles,
         }
 
+    def _chat_memory_path(self, chat_id: str) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(chat_id or "")).strip("_") or "default"
+        return self.memory_dir / f"{safe_id}.json"
+
+    def _bind_active_chat_memory(self, chat_id: str):
+        target = self._chat_memory_path(chat_id)
+        if self.memory.path != target:
+            self.memory.bind_path(target, save=True)
+
     def get_memory_payload(self) -> Dict[str, Any]:
         return {
+            "chat_id": self.active_chat_id,
             "facts": self.memory.list_facts(),
             "recent_summaries": list(self.memory.recent_summaries),
         }
@@ -2085,11 +2207,14 @@ class EngineState:
 
     def clear_chat(self) -> Dict[str, Any]:
         with self.gen_lock:
-            self.memory.record_turns_summary(self.session_turns)
+            if self.active_chat_id is not None:
+                self.memory.record_turns_summary(self.session_turns)
             self.session_turns.clear()
             self.ollama_messages.clear()
             self.active_chat_id = None
             self.loaded_chat_context = ""
+            # Fresh empty memory for the new chat (isolated from previous chats)
+            self.memory = LongTermMemory(path=None)
             if self.model is not None:
                 self.kv_cache = Qwen3KVCache(self.model.cfg.num_layers)
             self.is_first_turn = True
@@ -2103,6 +2228,7 @@ class EngineState:
             return None
         with self.gen_lock:
             self.active_chat_id = chat["id"]
+            self.memory = LongTermMemory(self._chat_memory_path(chat["id"]))
             self.session_turns.clear()
             self.ollama_messages.clear()
             msgs = chat.get("messages", [])
@@ -2149,6 +2275,13 @@ class EngineState:
 
     def delete_chat(self, chat_id: str) -> Dict[str, Any]:
         removed = self.chat_history.delete_chat(chat_id)
+        if removed:
+            mem_path = self._chat_memory_path(chat_id)
+            if mem_path.exists():
+                try:
+                    mem_path.unlink()
+                except OSError:
+                    pass
         reset_active = False
         if removed and self.active_chat_id == chat_id:
             self.clear_chat()
@@ -2187,6 +2320,13 @@ class EngineState:
             "sidebar_collapsed": self.sidebar_collapsed,
             "max_tokens": self.default_max_tokens,
             "temperature": self.default_temperature,
+            "voice_stt_model": self.voice_stt_model,
+            "voice_tts_backend": self.voice_tts_backend,
+            "voice_tts_voice": self.voice_tts_voice,
+            "voice_tts_speed": self.voice_tts_speed,
+            "voice_auto_send": self.voice_auto_send,
+            "voice_barge_in": self.voice_barge_in,
+            "voice_silence_ms": self.voice_silence_ms,
             "recommended": recommended,
         }
 
@@ -2236,6 +2376,30 @@ class EngineState:
             self.default_max_tokens = max(32, min(4096, int(body["max_tokens"])))
         if "temperature" in body:
             self.default_temperature = max(0.0, min(2.0, float(body["temperature"])))
+        if "voice_stt_model" in body:
+            vm = str(body["voice_stt_model"]).strip()
+            if vm in ALLOWED_VOICE_STT_MODELS:
+                self.voice_stt_model = vm
+        if "voice_tts_backend" in body:
+            vb = str(body["voice_tts_backend"]).strip().lower()
+            if vb in ALLOWED_VOICE_TTS_BACKENDS:
+                self.voice_tts_backend = vb
+        if "voice_tts_voice" in body:
+            self.voice_tts_voice = str(body["voice_tts_voice"] or "").strip()[:200]
+        if "voice_tts_speed" in body:
+            try:
+                self.voice_tts_speed = max(0.5, min(2.0, float(body["voice_tts_speed"])))
+            except (TypeError, ValueError):
+                pass
+        if "voice_auto_send" in body:
+            self.voice_auto_send = bool(body["voice_auto_send"])
+        if "voice_barge_in" in body:
+            self.voice_barge_in = bool(body["voice_barge_in"])
+        if "voice_silence_ms" in body:
+            try:
+                self.voice_silence_ms = max(400, min(4000, int(body["voice_silence_ms"])))
+            except (TypeError, ValueError):
+                pass
 
         if self.planner is not None:
             self.planner.vram_safety_headroom_gb = self.vram_headroom_gb
@@ -2944,6 +3108,10 @@ def make_handler(state: EngineState):
                 self._send_json(HTTPStatus.OK, state.get_settings_payload())
                 return
 
+            if path == "/api/voice/status":
+                self._send_json(HTTPStatus.OK, state.get_voice_status_payload())
+                return
+
             if path == "/api/models":
                 ver = state.get_models_version()
                 etag = f'W/"{ver}"'
@@ -3078,6 +3246,113 @@ def make_handler(state: EngineState):
                     self._send_json(HTTPStatus.CONFLICT, {"error": "Wait for generation to finish."})
                     return
                 self._send_json(HTTPStatus.OK, state.update_settings(body))
+                return
+
+            if path == "/api/stt":
+                body = self._read_json_body()
+                if body is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+                    return
+                audio_b64 = str(body.get("audio_b64") or "").strip()
+                if not audio_b64:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "No audio data provided."})
+                    return
+                if audio_b64.startswith("data:") and ";base64," in audio_b64:
+                    audio_b64 = audio_b64.split(";base64,", 1)[1].strip()
+                if len(audio_b64) > (MAX_AUDIO_BYTES * 4 // 3) + 64:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Audio exceeds 25 MB limit."})
+                    return
+                raw_ext = str(body.get("ext") or ".webm").strip().lower()
+                if raw_ext and not raw_ext.startswith("."):
+                    raw_ext = "." + raw_ext
+                ext = raw_ext if raw_ext in ALLOWED_AUDIO_EXTS else ".webm"
+                model_name = str(body.get("model") or state.voice_stt_model or "base.en").strip()
+                if model_name not in ALLOWED_VOICE_STT_MODELS:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid STT model: {model_name}"})
+                    return
+                try:
+                    audio_bytes = base64.b64decode(audio_b64, validate=True)
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid base64 audio payload."})
+                    return
+                if not audio_bytes:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Decoded audio is empty."})
+                    return
+                if len(audio_bytes) > MAX_AUDIO_BYTES:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Audio exceeds 25 MB limit."})
+                    return
+                eng, err = state.get_voice_engine()
+                if eng is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": f"Voice engine unavailable: {err}"})
+                    return
+                try:
+                    res = eng.transcribe_bytes(audio_bytes, ext=ext, model_name=model_name)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except (RuntimeError, ImportError) as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": f"STT failed: {exc}"})
+                    return
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "text": res.get("text", ""),
+                    "language": res.get("language", "en"),
+                    "model": res.get("model", model_name),
+                    "duration_ms": res.get("duration_ms", 0.0),
+                })
+                return
+
+            if path == "/api/tts":
+                body = self._read_json_body()
+                if body is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
+                    return
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "No text provided."})
+                    return
+                if len(text) > MAX_TTS_TEXT_CHARS:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Text exceeds {MAX_TTS_TEXT_CHARS} character limit."})
+                    return
+                backend = str(body.get("backend") or state.voice_tts_backend or "auto").strip().lower()
+                if backend not in ALLOWED_VOICE_TTS_BACKENDS:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid TTS backend: {backend}"})
+                    return
+                if backend == "browser":
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "Browser TTS backend selected; use Web Speech API."})
+                    return
+                voice = str(body.get("voice") if "voice" in body else state.voice_tts_voice or "").strip()
+                try:
+                    raw_speed = body.get("speed", state.voice_tts_speed)
+                    speed = max(0.5, min(2.0, float(raw_speed)))
+                except (TypeError, ValueError):
+                    speed = state.voice_tts_speed
+                eng, err = state.get_voice_engine()
+                if eng is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": f"Voice engine unavailable: {err}"})
+                    return
+                try:
+                    wav_bytes, used_backend = eng.synthesize_wav(text, backend=backend, voice=voice, speed=speed)
+                except (ValueError, RuntimeError, ImportError) as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": f"TTS failed: {exc}"})
+                    return
+                if not wav_bytes:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "TTS returned empty audio."})
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(wav_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-TTS-Backend", str(used_backend))
+                self._send_security_headers(include_csp=False)
+                self.end_headers()
+                self.wfile.write(wav_bytes)
                 return
 
             if path == "/api/models/install":

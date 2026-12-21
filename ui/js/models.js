@@ -58,6 +58,7 @@ export function openSettingsModal(triggerEl = null, initialTab = null) {
   getFocusTrap().activate(triggerEl);
   loadSettings();
   loadModels({ forceRender: true });
+  refreshVoiceStatus();
 }
 
 export function closeSettingsModal() {
@@ -103,6 +104,31 @@ function syncManualCapsDisabled() {
   if (warmCap) warmCap.disabled = autoOn;
 }
 
+export async function refreshVoiceStatus() {
+  const el = $("voiceStatusLine");
+  if (!el) return;
+  el.textContent = "Checking voice backends…";
+  try {
+    const res = await fetch("/api/voice/status", { cache: "no-store" });
+    if (!res.ok) {
+      el.textContent = `Voice status unavailable (HTTP ${res.status})`;
+      return;
+    }
+    const data = await res.json();
+    const st = data.status || {};
+    const sttTxt = st.faster_whisper ? "faster-whisper ready" : "faster-whisper missing";
+    const ttsParts = [];
+    if (st.kokoro_ready) ttsParts.push("kokoro");
+    if (st.piper_ready) ttsParts.push("piper");
+    if (st.pyttsx3) ttsParts.push("pyttsx3");
+    ttsParts.push("browser");
+    const rec = st.recommended_tts_backend ? ` · rec: ${st.recommended_tts_backend}` : "";
+    el.textContent = `STT: ${sttTxt} · TTS: ${ttsParts.join(", ")}${rec}`;
+  } catch {
+    el.textContent = "Voice status unavailable.";
+  }
+}
+
 export async function loadSettings() {
   try {
     const res = await fetch("/api/settings", { cache: "no-store" });
@@ -116,6 +142,17 @@ export async function loadSettings() {
     $("setTopK").value = s.top_k;
     $("setRepPen").value = s.repetition_penalty;
     $("setSystemPrompt").value = s.system_prompt || "You are a helpful AI assistant.";
+    if ($("voiceSttModel")) $("voiceSttModel").value = s.voice_stt_model || "base.en";
+    if ($("voiceTtsBackend")) $("voiceTtsBackend").value = s.voice_tts_backend || "auto";
+    if ($("voiceTtsVoice")) $("voiceTtsVoice").value = s.voice_tts_voice || "";
+    if ($("voiceTtsSpeed")) {
+      const spd = typeof s.voice_tts_speed === "number" ? s.voice_tts_speed : 1.0;
+      $("voiceTtsSpeed").value = String(spd);
+      if ($("voiceTtsSpeedVal")) $("voiceTtsSpeedVal").textContent = `${Number(spd).toFixed(2)}\u00d7`;
+    }
+    if ($("voiceAutoSend")) $("voiceAutoSend").checked = s.voice_auto_send !== false;
+    if ($("voiceBargeIn")) $("voiceBargeIn").checked = s.voice_barge_in !== false;
+    if ($("voiceSilenceMs")) $("voiceSilenceMs").value = String(s.voice_silence_ms ?? 1100);
     $("setAutoOpt").checked = !!s.auto_optimize;
     $("setLookahead").checked = !!s.lookahead;
     $("setHotCap").value = s.max_hot_cap ?? "";
@@ -556,22 +593,42 @@ export function initModelsBindings() {
 
   $("setAutoOpt").addEventListener("change", syncManualCapsDisabled);
 
+  if ($("voiceTtsSpeed")) {
+    $("voiceTtsSpeed").addEventListener("input", () => {
+      if ($("voiceTtsSpeedVal")) {
+        $("voiceTtsSpeedVal").textContent = `${Number($("voiceTtsSpeed").value).toFixed(2)}\u00d7`;
+      }
+    });
+  }
+  if ($("refreshVoiceStatusBtn")) {
+    $("refreshVoiceStatusBtn").addEventListener("click", () => refreshVoiceStatus());
+  }
+
   $("saveFeaturesBtn").addEventListener("click", async () => {
     state.uiPrefs.showPlanner = $("optShowPlanner").checked;
     state.uiPrefs.showTelemetry = $("optShowTelemetry").checked;
+    const payload = {
+      show_planner: state.uiPrefs.showPlanner,
+      show_telemetry: state.uiPrefs.showTelemetry,
+      top_p: Number($("setTopP").value),
+      top_k: Number($("setTopK").value),
+      repetition_penalty: Number($("setRepPen").value),
+      system_prompt: $("setSystemPrompt").value,
+      voice_stt_model: $("voiceSttModel") ? $("voiceSttModel").value : "base.en",
+      voice_tts_backend: $("voiceTtsBackend") ? $("voiceTtsBackend").value : "auto",
+      voice_tts_voice: $("voiceTtsVoice") ? $("voiceTtsVoice").value.trim() : "",
+      voice_tts_speed: $("voiceTtsSpeed") ? Number($("voiceTtsSpeed").value) : 1.0,
+      voice_auto_send: $("voiceAutoSend") ? $("voiceAutoSend").checked : true,
+      voice_barge_in: $("voiceBargeIn") ? $("voiceBargeIn").checked : true,
+      voice_silence_ms: $("voiceSilenceMs") ? Math.min(4000, Math.max(400, Number($("voiceSilenceMs").value) || 1100)) : 1100,
+    };
     const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        show_planner: state.uiPrefs.showPlanner,
-        show_telemetry: state.uiPrefs.showTelemetry,
-        top_p: Number($("setTopP").value),
-        top_k: Number($("setTopK").value),
-        repetition_penalty: Number($("setRepPen").value),
-        system_prompt: $("setSystemPrompt").value,
-      }),
+      body: JSON.stringify(payload),
     });
     if (res.ok) {
+      callbacks.onSettingsLoaded(payload);
       composerStatus.textContent = "Settings saved.";
       toast("Settings saved.");
       closeSettingsModal();

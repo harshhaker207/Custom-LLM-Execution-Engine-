@@ -8,6 +8,7 @@ Pure-Python / PyTorch GGUF Mmap Reader & Vectorized GPU Dequantizer:
 import mmap
 import os
 import struct
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -63,7 +64,7 @@ def dequantize_q4_k(raw_bytes: torch.Tensor, target_shape: Tuple[int, ...], dtyp
     """
     blocks = raw_bytes.view(-1, 144)
     n_blocks = blocks.shape[0]
-    work_dtype = torch.float16 if dtype == torch.float16 else torch.float32
+    work_dtype = torch.float32
 
     d = blocks[:, 0:2].contiguous().view(torch.float16).to(work_dtype).unsqueeze(-1)
     dmin = blocks[:, 2:4].contiguous().view(torch.float16).to(work_dtype).unsqueeze(-1)
@@ -91,7 +92,7 @@ def dequantize_q6_k(raw_bytes: torch.Tensor, target_shape: Tuple[int, ...], dtyp
     """
     blocks = raw_bytes.view(-1, 210)
     n_blocks = blocks.shape[0]
-    work_dtype = torch.float16 if dtype == torch.float16 else torch.float32
+    work_dtype = torch.float32
 
     ql = blocks[:, 0:128].view(n_blocks, 2, 2, 32)
     qh = blocks[:, 128:192].view(n_blocks, 2, 32)
@@ -247,16 +248,18 @@ class GGUFMmapFile:
         self._file.close()
         self._file = None
         self._raw_fd = open(self.path, "rb", buffering=0)
+        self._fd_lock = threading.Lock()
 
     def _read_exact_into(self, offset: int, mv: memoryview):
-        self._raw_fd.seek(offset)
-        pos = 0
-        total = len(mv)
-        while pos < total:
-            n = self._raw_fd.readinto(mv[pos:])
-            if not n:
-                raise EOFError(f"Unexpected EOF reading {total} bytes at {offset + pos} in {self.path}")
-            pos += n
+        with self._fd_lock:
+            self._raw_fd.seek(offset)
+            pos = 0
+            total = len(mv)
+            while pos < total:
+                n = self._raw_fd.readinto(mv[pos:])
+                if not n:
+                    raise EOFError(f"Unexpected EOF reading {total} bytes at {offset + pos} in {self.path}")
+                pos += n
 
     def _read_u64(self, pos: int) -> Tuple[int, int]:
         return struct.unpack_from("<Q", self._mmap, pos)[0], pos + 8
@@ -296,6 +299,8 @@ class GGUFMmapFile:
         if magic != b"GGUF":
             raise ValueError(f"Not a valid GGUF file: {self.path}")
         ver, n_tensors, n_kv = struct.unpack_from("<IQQ", self._mmap, 4)
+        if ver not in (2, 3):
+            raise ValueError(f"Unsupported GGUF version {ver} in {self.path} (expected 2 or 3)")
         pos = 24
 
         for _ in range(n_kv):

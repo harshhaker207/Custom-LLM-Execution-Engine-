@@ -97,6 +97,41 @@ class ChunkedKVCache:
         self.seq_lens[layer_idx] = req_len
         return bk[:, :, :req_len, :], bv[:, :, :req_len, :]
 
+    def reserve(
+        self,
+        min_cap: int,
+        bsz: int = 1,
+        n_kv: Optional[int] = None,
+        head_dim: Optional[int] = None,
+        dtype: Optional[torch.dtype] = None,
+        device: Optional[torch.device] = None,
+    ):
+        """Pre-allocates KV buffers to at least `min_cap` tokens (rounded up to `chunk_size`)."""
+        if min_cap <= 0:
+            return
+        new_cap = ((min_cap + self.chunk_size - 1) // self.chunk_size) * self.chunk_size
+        for i in range(self.num_layers):
+            bk, bv = self.k_bufs[i], self.v_bufs[i]
+            cur_len = self.seq_lens[i]
+            if bk is not None:
+                if bk.shape[2] >= new_cap:
+                    continue
+                b, nk, _, hd = bk.shape
+                dt, dev = bk.dtype, bk.device
+                nk_buf = torch.empty((b, nk, new_cap, hd), dtype=dt, device=dev)
+                nv_buf = torch.empty((b, nk, new_cap, hd), dtype=bv.dtype, device=dev)
+                if cur_len > 0:
+                    nk_buf[:, :, :cur_len, :] = bk[:, :, :cur_len, :]
+                    nv_buf[:, :, :cur_len, :] = bv[:, :, :cur_len, :]
+                self.k_bufs[i] = nk_buf
+                self.v_bufs[i] = nv_buf
+                del bk, bv
+            elif n_kv is not None and head_dim is not None:
+                dt = dtype if dtype is not None else torch.float16
+                dev = device if device is not None else torch.device("cpu")
+                self.k_bufs[i] = torch.empty((bsz, n_kv, new_cap, head_dim), dtype=dt, device=dev)
+                self.v_bufs[i] = torch.empty((bsz, n_kv, new_cap, head_dim), dtype=dt, device=dev)
+
     def get_seq_length(self) -> int:
         return self.seq_lens[0] if self.seq_lens else 0
 

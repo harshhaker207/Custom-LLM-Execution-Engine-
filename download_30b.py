@@ -6,6 +6,7 @@ Features:
 """
 
 import argparse
+import hashlib
 import time
 from pathlib import Path
 import requests
@@ -27,7 +28,25 @@ QUANT_URLS = {
 }
 
 
-def download_resumable(quant: str, out_dir: Path, max_mb: float = 0.0):
+def verify_sha256(path: Path, expected_sha256: str):
+    expected = expected_sha256.strip().lower()
+    if not expected:
+        return
+    print(f"[Downloader] Verifying SHA-256 for {path.name}...")
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if actual != expected:
+        raise ValueError(f"SHA-256 mismatch for {path}: expected {expected}, got {actual}")
+    print(f"[Downloader] SHA-256 OK ({actual[:16]}...)")
+
+
+def download_resumable(quant: str, out_dir: Path, max_mb: float = 0.0, max_retries: int = 10, sha256: str = ""):
     filename, url = QUANT_URLS[quant]
     out_dir.mkdir(parents=True, exist_ok=True)
     final_path = out_dir / filename
@@ -35,6 +54,7 @@ def download_resumable(quant: str, out_dir: Path, max_mb: float = 0.0):
 
     if final_path.exists():
         print(f"[Downloader] Already downloaded: {final_path} ({final_path.stat().st_size / (1024**3):.2f} GB)")
+        verify_sha256(final_path, sha256)
         return final_path
 
     # Probe total file size with retry
@@ -63,6 +83,7 @@ def download_resumable(quant: str, out_dir: Path, max_mb: float = 0.0):
         if existing >= total_bytes:
             part_path.rename(final_path)
             print(f"\n[Downloader] Download complete -> {final_path}")
+            verify_sha256(final_path, sha256)
             return final_path
 
         if existing > 0:
@@ -119,8 +140,12 @@ def download_resumable(quant: str, out_dir: Path, max_mb: float = 0.0):
 
         except (requests.exceptions.RequestException, TimeoutError, ConnectionError, OSError) as e:
             retries += 1
-            wait_s = min(30, 3 * retries)
-            print(f"\n[Downloader] Network blip ({type(e).__name__}). Auto-retrying in {wait_s}s...")
+            if retries > max_retries:
+                raise RuntimeError(
+                    f"Download failed after {max_retries} retries: {type(e).__name__}: {e}"
+                ) from e
+            wait_s = min(30, 2 ** min(retries, 5))
+            print(f"\n[Downloader] Network blip ({type(e).__name__}) retry {retries}/{max_retries}. Auto-retrying in {wait_s}s...")
             time.sleep(wait_s)
             continue
 
@@ -130,8 +155,9 @@ def main():
     parser.add_argument("--quant", choices=list(QUANT_URLS.keys()), default="Q2_K", help="Quantization variant")
     parser.add_argument("--out-dir", type=str, default="models_gguf", help="Output directory")
     parser.add_argument("--max-mb", type=float, default=0.0, help="Stop after N MB (for testing resume)")
+    parser.add_argument("--sha256", type=str, default="", help="Optional expected SHA-256 hex digest for verification")
     args = parser.parse_args()
-    download_resumable(args.quant, Path(args.out_dir), max_mb=args.max_mb)
+    download_resumable(args.quant, Path(args.out_dir), max_mb=args.max_mb, sha256=args.sha256)
 
 
 if __name__ == "__main__":

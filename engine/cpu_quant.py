@@ -11,6 +11,7 @@ from typing import List, Tuple
 import torch
 
 
+_SUPPORTED_KQUANT_TYPES = {10, 11, 12, 13, 14}
 _CPU_DLL_PATH = Path(__file__).resolve().parent / "cpu" / "cpu_quant_avx2.dll"
 _CPU_LIB = None
 _CPU_MOE_FN = None
@@ -33,6 +34,15 @@ def _load_cpu_lib():
     if not _CPU_DLL_PATH.exists():
         return None
     lib = ctypes.CDLL(str(_CPU_DLL_PATH))
+    abi_fn = getattr(lib, "cpu_quant_abi_version", None)
+    if abi_fn is not None:
+        abi_fn.argtypes = []
+        abi_fn.restype = ctypes.c_int
+        ver = abi_fn()
+        if ver != 201:
+            raise RuntimeError(
+                f"cpu_quant_avx2 ABI version mismatch: expected 201, got {ver} ({_CPU_DLL_PATH})"
+            )
     fn = lib.cpu_moe_batch_f16
     fn.argtypes = [
         ctypes.POINTER(ctypes.c_uint64),
@@ -110,6 +120,17 @@ def cpu_moe_batch_f16(
     Executes up to 8 MoE experts directly on CPU RAM via AVX2+FMA+OpenMP, accumulating
     the router-weighted FP16 output into `out_f16_cpu`.
     """
+    if (
+        gate_type not in _SUPPORTED_KQUANT_TYPES
+        or up_type not in _SUPPORTED_KQUANT_TYPES
+        or down_type not in _SUPPORTED_KQUANT_TYPES
+    ):
+        raise ValueError(
+            f"Unsupported K-quant type(s) for cpu_moe_batch_f16: "
+            f"gate={gate_type}, up={up_type}, down={down_type}. "
+            f"Supported: {sorted(_SUPPORTED_KQUANT_TYPES)}"
+        )
+
     lib = _CPU_LIB if _CPU_LIB is not None else _load_cpu_lib()
     if lib is None or _CPU_MOE_FN is None:
         raise RuntimeError(f"Missing CPU AVX2 DLL: {_CPU_DLL_PATH}")

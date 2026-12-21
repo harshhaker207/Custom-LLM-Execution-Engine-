@@ -1,0 +1,16 @@
+torch
+tokenizers
+numpy
+requests
+huggingface_hub
+safetensors
+pypdf
+
+# Optional local voice mode (CPU-only)
+faster-whisper
+kokoro-onnx
+pyttsx3
+soundfile
+scipy
+# piper-tts
+

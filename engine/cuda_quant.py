@@ -25,6 +25,14 @@ from engine.gguf_loader import (
 from engine.shared_utils import rms_norm
 
 
+SUPPORTED_KQUANT_TYPES = {
+    GGML_TYPE_Q2_K,
+    GGML_TYPE_Q3_K,
+    GGML_TYPE_Q4_K,
+    GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K,
+}
+
 _DLL_PATH = Path(__file__).resolve().parent / "cuda" / "quant_kernels_v5.dll"
 _LIB = None
 _GEMV_FNS = {}
@@ -38,6 +46,7 @@ _QK_ROPE_FN = None
 _KV_GQA_FN = None
 _ROUTER_TOPK_FN = None
 _LAYER_ATTN_FN = None
+_CHECK_LAST_ERR_FN = None
 _G_ARR = (ctypes.c_uint64 * 8)()
 _U_ARR = (ctypes.c_uint64 * 8)()
 _D_ARR = (ctypes.c_uint64 * 8)()
@@ -108,12 +117,38 @@ _DEQUANT_MAP = {
 
 
 def _load_cuda_lib():
-    global _LIB, _SMALL_M_FN, _MOE_K_FN, _MOE_K_MAPPED_FN, _QKV_FN, _RMS_NORM_FN, _QK_ROPE_FN, _KV_GQA_FN, _ROUTER_TOPK_FN, _LAYER_ATTN_FN
+    global _LIB, _SMALL_M_FN, _MOE_K_FN, _MOE_K_MAPPED_FN, _QKV_FN, _RMS_NORM_FN, _QK_ROPE_FN, _KV_GQA_FN, _ROUTER_TOPK_FN, _LAYER_ATTN_FN, _CHECK_LAST_ERR_FN
     if _LIB is not None:
         return _LIB
     if not _DLL_PATH.exists() or not torch.cuda.is_available():
         return None
     lib = ctypes.CDLL(str(_DLL_PATH))
+
+    abi_fn = getattr(lib, "get_quant_kernels_abi_version", None)
+    if abi_fn is not None:
+        abi_fn.argtypes = []
+        abi_fn.restype = ctypes.c_int
+        ver = abi_fn()
+        if ver != 501:
+            raise RuntimeError(
+                f"CUDA quant_kernels ABI version mismatch: expected 501, got {ver} ({_DLL_PATH})"
+            )
+
+    args_sz_fn = getattr(lib, "get_layer_attn_args_size", None)
+    if args_sz_fn is not None:
+        args_sz_fn.argtypes = []
+        args_sz_fn.restype = ctypes.c_int
+        actual_sz = args_sz_fn()
+        expected_sz = ctypes.sizeof(LayerAttnRouterArgs)
+        if actual_sz != expected_sz:
+            raise RuntimeError(
+                f"LayerAttnRouterArgs size mismatch: DLL expects {actual_sz} bytes, Python defines {expected_sz} bytes"
+            )
+
+    _CHECK_LAST_ERR_FN = getattr(lib, "check_cuda_last_error", None)
+    if _CHECK_LAST_ERR_FN is not None:
+        _CHECK_LAST_ERR_FN.argtypes = []
+        _CHECK_LAST_ERR_FN.restype = ctypes.c_int
     for tt, fn in _GEMV_MAP.items():
         f = getattr(lib, fn)
         f.argtypes = [
@@ -211,6 +246,7 @@ def _load_cuda_lib():
 
     _LAYER_ATTN_FN = lib.launch_layer_attn_and_router_f16
     _LAYER_ATTN_FN.argtypes = [ctypes.POINTER(LayerAttnRouterArgs)]
+    _LAYER_ATTN_FN.restype = ctypes.c_int
 
     _LIB = lib
     return _LIB
@@ -218,6 +254,14 @@ def _load_cuda_lib():
 
 def has_cuda_kernels() -> bool:
     return (_LIB if _LIB is not None else _load_cuda_lib()) is not None
+
+
+def cuda_check_last_error() -> int:
+    """Returns cudaGetLastError() as int (0 == cudaSuccess), or 0 if DLL is not loaded."""
+    lib = _LIB if _LIB is not None else _load_cuda_lib()
+    if lib is None or _CHECK_LAST_ERR_FN is None:
+        return 0
+    return int(_CHECK_LAST_ERR_FN())
 
 
 def cuda_rms_norm_f16(x: torch.Tensor, weight: torch.Tensor, eps: float, out: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -451,8 +495,8 @@ def cuda_layer_attn_and_router_f16(args: LayerAttnRouterArgs) -> bool:
     """Executes complete layer Attention + KV Append + GQA + O_proj + AddRMSNorm + RouterTopK in 1 C call."""
     lib = _LIB if _LIB is not None else _load_cuda_lib()
     if lib is not None and _LAYER_ATTN_FN is not None:
-        _LAYER_ATTN_FN(ctypes.byref(args))
-        return True
+        rc = _LAYER_ATTN_FN(ctypes.byref(args))
+        return rc == 0 or rc is None
     return False
 
 
@@ -473,6 +517,16 @@ def moe_k_experts_f16(
     Executes up to 8 active MoE experts in 2 fused CUDA kernel launches, reading
     router_weights directly from GPU memory via `slot_map` (zero router-weight D2H/H2D sync).
     """
+    if (
+        gate_type not in SUPPORTED_KQUANT_TYPES
+        or up_type not in SUPPORTED_KQUANT_TYPES
+        or down_type not in SUPPORTED_KQUANT_TYPES
+    ):
+        raise ValueError(
+            f"Unsupported K-quant type(s) for moe_k_experts_f16: "
+            f"gate={gate_type}, up={up_type}, down={down_type}. "
+            f"Supported: {sorted(SUPPORTED_KQUANT_TYPES)}"
+        )
     n_exp = len(expert_triples)
     if _LIB is None:
         _load_cuda_lib()

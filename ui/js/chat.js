@@ -34,6 +34,9 @@ let callbacks = {
   fetchMemory: () => {},
   fetchChats: () => {},
   onOpenRecommendedModels: () => {},
+  onVoiceToken: null,
+  onVoiceDone: null,
+  onVoiceError: null,
 };
 
 export function configureChatCallbacks(cbs) {
@@ -623,6 +626,7 @@ export async function loadChatById(id) {
   if (composerStatus) composerStatus.textContent = `Opened chat: ${chat.title}`;
   callbacks.fetchChats();
   callbacks.fetchStatus();
+  callbacks.fetchMemory();
 }
 
 export async function sendPrompt(overrideReq = null) {
@@ -826,6 +830,7 @@ export async function sendPrompt(overrideReq = null) {
           liveSpeedBadge.textContent = `${evt.tps.toFixed(2)} tok/s`;
           composerStatus.textContent = "Generating response...";
           scheduleRender();
+          if (typeof callbacks.onVoiceToken === "function") callbacks.onVoiceToken(evt.text);
         } else if (evt.type === "done") {
           clearWaitUI();
           rawReply = evt.reply || rawReply;
@@ -858,14 +863,17 @@ export async function sendPrompt(overrideReq = null) {
           }
           callbacks.fetchChats();
           scrollToBottom(false);
+          if (typeof callbacks.onVoiceDone === "function") callbacks.onVoiceDone(rawReply, !!evt.stopped);
         } else if (evt.type === "error") {
           attachRetryButton(evt.error || "Generation error", evt.technical_detail || "");
+          if (typeof callbacks.onVoiceError === "function") callbacks.onVoiceError(evt.error || "Generation error");
         }
       }
       if (done) break;
     }
   } catch (err) {
     attachRetryButton(String(err), err?.stack || "");
+    if (typeof callbacks.onVoiceError === "function") callbacks.onVoiceError(String(err));
   } finally {
     clearInterval(waitInterval);
     if (turn.waitWrap && turn.waitWrap.parentNode) turn.waitWrap.remove();
@@ -874,7 +882,9 @@ export async function sendPrompt(overrideReq = null) {
     await callbacks.fetchStatus();
     await callbacks.fetchMemory();
     setButtonMode("send");
-    promptInput.focus();
+    if (!overrideReq?.fromVoice) {
+      promptInput.focus();
+    }
   }
 }
 

@@ -18,12 +18,23 @@ import {
   restoreDraftForCurrentChat,
   clearConversationDOM,
   loadChatById,
+  sendPrompt,
   setButtonMode,
   closeAttachMenu,
   closeLightbox,
   updateVisionWarnBar,
   updateWelcomeState,
 } from "./chat.js";
+import {
+  configureVoiceCallbacks,
+  initVoiceBindings,
+  updateVoiceSettings,
+  onAssistantToken,
+  onAssistantDone,
+  onAssistantError,
+  isCallActive,
+  hangUp,
+} from "./voice.js";
 import {
   configureModelsCallbacks,
   initModelsBindings,
@@ -642,6 +653,10 @@ function initGlobalEscapeAndVisibility() {
       closeSettingsModal();
       return;
     }
+    if (isCallActive()) {
+      hangUp();
+      return;
+    }
     if (state.isGenerating) {
       fetch("/api/stop", { method: "POST" }).catch(() => {});
     }
@@ -668,12 +683,23 @@ function bootstrap() {
     fetchMemory,
     fetchChats,
     onOpenRecommendedModels: () => openModelsTab({ scrollToRecommended: true, triggerEl: $("firstRunDownloadBtn") }),
+    onVoiceToken: (delta) => onAssistantToken(delta),
+    onVoiceDone: (reply, stopped) => onAssistantDone(reply, stopped),
+    onVoiceError: (msg) => onAssistantError(msg),
+  });
+
+  configureVoiceCallbacks({
+    onSubmitTranscript: (text) => sendPrompt({ userText: text, attached: [], prompt: text, fromVoice: true }),
+    onStopGeneration: () => fetch("/api/stop", { method: "POST" }).catch(() => {}),
+    isGenerating: () => state.isGenerating,
+    isModelReady: () => state.engineStatus === "ready",
   });
 
   configureModelsCallbacks({
     fetchStatus,
     onVisionModelsChange: () => updateVisionWarnBar(),
     onSettingsLoaded: (s) => {
+      updateVoiceSettings(s);
       if (typeof s.sidebar_collapsed === "boolean") {
         $("sidebar").classList.toggle("collapsed", s.sidebar_collapsed);
       }
@@ -695,6 +721,7 @@ function bootstrap() {
   initSidebarAndControls();
   initChatBindings();
   initModelsBindings();
+  initVoiceBindings();
   initGlobalEscapeAndVisibility();
 
   loadSettings();

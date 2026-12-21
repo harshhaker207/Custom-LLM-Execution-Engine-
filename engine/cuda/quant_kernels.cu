@@ -639,9 +639,20 @@ __global__ void quantize_q8_global_kernel(
 static Q8Shared* d_q8_pool = nullptr;
 static inline Q8Shared* get_q8_pool() {
     if (d_q8_pool == nullptr) {
-        cudaMalloc((void**)&d_q8_pool, 8 * sizeof(Q8Shared));
+        Q8Shared* tmp = nullptr;
+        cudaError_t err = cudaMalloc((void**)&tmp, 8 * sizeof(Q8Shared));
+        if (err == cudaSuccess && tmp != nullptr) {
+            d_q8_pool = tmp;
+        } else {
+            if (tmp != nullptr) cudaFree(tmp);
+            return nullptr;
+        }
     }
     return d_q8_pool;
+}
+
+static inline bool is_supported_kquant(int t) {
+    return t >= GGML_Q2_K && t <= GGML_Q6_K;
 }
 
 static inline void launch_quant_q8_vecs(const __half* x, int cols, int n_vecs, Q8Shared* dst, cudaStream_t s) {
@@ -1176,8 +1187,8 @@ static inline size_t gemv_shmem_bytes(int cols) {
 template<int TTYPE>
 static inline void dispatch_gemv_type(const void* W, const void* x, void* y, int rows, int cols, void* stream) {
     cudaStream_t s = (cudaStream_t)stream;
-    if (cols <= 4096 && ((cols & 255) == 0)) {
-        Q8Shared* q8 = get_q8_pool();
+    Q8Shared* q8 = (cols <= 4096 && ((cols & 255) == 0)) ? get_q8_pool() : nullptr;
+    if (q8 != nullptr) {
         launch_quant_q8_vecs((const __half*)x, cols, 1, q8, s);
         generic_gemv_q8_kernel<TTYPE><<<(rows + 3) / 4, 128, 0, s>>>((const uint8_t*)W, q8, (__half*)y, rows, cols);
     } else {
@@ -1239,17 +1250,17 @@ __declspec(dllexport) void launch_moe_k_experts_mapped_f16(
     dim3 grid1((inter_dim + 3) / 4, n_exp);
     int grid2 = (hidden_dim + 3) / 4;
 
-    if (hidden_dim <= 4096 && ((hidden_dim & 255) == 0)) {
-        Q8Shared* q8 = get_q8_pool();
-        launch_quant_q8_vecs((const __half*)x, hidden_dim, 1, q8, s);
+    Q8Shared* q8_g = (hidden_dim <= 4096 && ((hidden_dim & 255) == 0)) ? get_q8_pool() : nullptr;
+    if (q8_g != nullptr) {
+        launch_quant_q8_vecs((const __half*)x, hidden_dim, 1, q8_g, s);
         if (gate_type == GGML_Q3_K && up_type == GGML_Q3_K) {
-            moe_batched_gate_up_silu_q8_t_kernel<GGML_Q3_K, GGML_Q3_K><<<grid1, 128, 0, s>>>(G, U, q8, (__half*)scratch_act, inter_dim, hidden_dim);
+            moe_batched_gate_up_silu_q8_t_kernel<GGML_Q3_K, GGML_Q3_K><<<grid1, 128, 0, s>>>(G, U, q8_g, (__half*)scratch_act, inter_dim, hidden_dim);
         } else if (gate_type == GGML_Q2_K && up_type == GGML_Q2_K) {
-            moe_batched_gate_up_silu_q8_t_kernel<GGML_Q2_K, GGML_Q2_K><<<grid1, 128, 0, s>>>(G, U, q8, (__half*)scratch_act, inter_dim, hidden_dim);
+            moe_batched_gate_up_silu_q8_t_kernel<GGML_Q2_K, GGML_Q2_K><<<grid1, 128, 0, s>>>(G, U, q8_g, (__half*)scratch_act, inter_dim, hidden_dim);
         } else if (gate_type == GGML_Q4_K && up_type == GGML_Q4_K) {
-            moe_batched_gate_up_silu_q8_t_kernel<GGML_Q4_K, GGML_Q4_K><<<grid1, 128, 0, s>>>(G, U, q8, (__half*)scratch_act, inter_dim, hidden_dim);
+            moe_batched_gate_up_silu_q8_t_kernel<GGML_Q4_K, GGML_Q4_K><<<grid1, 128, 0, s>>>(G, U, q8_g, (__half*)scratch_act, inter_dim, hidden_dim);
         } else {
-            moe_batched_gate_up_silu_q8_kernel<<<grid1, 128, 0, s>>>(G, U, q8, (__half*)scratch_act, inter_dim, hidden_dim, gate_type, up_type);
+            moe_batched_gate_up_silu_q8_kernel<<<grid1, 128, 0, s>>>(G, U, q8_g, (__half*)scratch_act, inter_dim, hidden_dim, gate_type, up_type);
         }
     } else {
         moe_batched_gate_up_silu_kernel<<<grid1, 128, 0, s>>>(
@@ -1257,16 +1268,16 @@ __declspec(dllexport) void launch_moe_k_experts_mapped_f16(
         );
     }
 
-    if (inter_dim <= 4096 && ((inter_dim & 255) == 0)) {
-        Q8Shared* q8 = get_q8_pool();
-        launch_quant_q8_vecs((const __half*)scratch_act, inter_dim, n_exp, q8, s);
+    Q8Shared* q8_d = (inter_dim <= 4096 && ((inter_dim & 255) == 0)) ? get_q8_pool() : nullptr;
+    if (q8_d != nullptr) {
+        launch_quant_q8_vecs((const __half*)scratch_act, inter_dim, n_exp, q8_d, s);
         switch (down_type) {
-            case GGML_Q2_K: moe_batched_down_accum_q8_t_kernel<GGML_Q2_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
-            case GGML_Q3_K: moe_batched_down_accum_q8_t_kernel<GGML_Q3_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
-            case GGML_Q4_K: moe_batched_down_accum_q8_t_kernel<GGML_Q4_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
-            case GGML_Q5_K: moe_batched_down_accum_q8_t_kernel<GGML_Q5_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
-            case GGML_Q6_K: moe_batched_down_accum_q8_t_kernel<GGML_Q6_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
-            default: moe_batched_down_accum_q8_kernel<<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8, (__half*)out_y, hidden_dim, inter_dim, down_type, n_exp, slot_map); break;
+            case GGML_Q2_K: moe_batched_down_accum_q8_t_kernel<GGML_Q2_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8_d, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
+            case GGML_Q3_K: moe_batched_down_accum_q8_t_kernel<GGML_Q3_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8_d, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
+            case GGML_Q4_K: moe_batched_down_accum_q8_t_kernel<GGML_Q4_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8_d, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
+            case GGML_Q5_K: moe_batched_down_accum_q8_t_kernel<GGML_Q5_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8_d, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
+            case GGML_Q6_K: moe_batched_down_accum_q8_t_kernel<GGML_Q6_K><<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8_d, (__half*)out_y, hidden_dim, inter_dim, n_exp, slot_map); break;
+            default: moe_batched_down_accum_q8_kernel<<<grid2, 128, 0, s>>>(D, (const float*)router_w_gpu, q8_d, (__half*)out_y, hidden_dim, inter_dim, down_type, n_exp, slot_map); break;
         }
     } else {
         moe_batched_down_accum_kernel<<<grid2, 128, 0, s>>>(
@@ -1302,8 +1313,8 @@ __declspec(dllexport) void launch_qkv_gemv_f16(
     int total_g = gq + gk + gv;
     cudaStream_t s = (cudaStream_t)stream;
 
-    if (cols <= 4096 && ((cols & 255) == 0)) {
-        Q8Shared* q8 = get_q8_pool();
+    Q8Shared* q8 = (cols <= 4096 && ((cols & 255) == 0)) ? get_q8_pool() : nullptr;
+    if (q8 != nullptr) {
         launch_quant_q8_vecs((const __half*)x, cols, 1, q8, s);
         if (tq == GGML_Q3_K && tk == GGML_Q3_K && tv == GGML_Q3_K) {
             qkv_fused_gemv_q8_same_kernel<GGML_Q3_K><<<total_g, 128, 0, s>>>(
@@ -1443,7 +1454,11 @@ __global__ void softmax_topk_norm_kernel(
     int warp_id = tid >> 5;
     int lane = tid & 31;
 
-    float v = (tid < num_experts) ? logits[tid] : -1e30f;
+    float v = -1e30f;
+    if (tid < num_experts) {
+        float raw = logits[tid];
+        v = isfinite(raw) ? raw : -1e30f;
+    }
 
     // 1. Softmax max
     float max_v = v;
@@ -1474,7 +1489,10 @@ __global__ void softmax_topk_norm_kernel(
     sum_p = s_warps[0] + s_warps[1] + s_warps[2] + s_warps[3];
     __syncthreads();
 
-    float cur_p = (tid < num_experts) ? (p / sum_p) : -1.0f;
+    float cur_p = -1.0f;
+    if (tid < num_experts) {
+        cur_p = (sum_p > 0.0f && isfinite(sum_p)) ? (p / sum_p) : 0.0f;
+    }
 
     // 3. Iterative top-k selection
     for (int k = 0; k < top_k; ++k) {
@@ -1644,7 +1662,23 @@ __declspec(dllexport) void launch_router_topk_f16(
     }
 }
 
-__declspec(dllexport) void launch_layer_attn_and_router_f16(const LayerAttnRouterArgs* a) {
+__declspec(dllexport) int get_quant_kernels_abi_version() {
+    return 501;
+}
+
+__declspec(dllexport) int get_layer_attn_args_size() {
+    return (int)sizeof(LayerAttnRouterArgs);
+}
+
+__declspec(dllexport) int check_cuda_last_error() {
+    return (int)cudaGetLastError();
+}
+
+__declspec(dllexport) int launch_layer_attn_and_router_f16(const LayerAttnRouterArgs* a) {
+    if (a == nullptr || !is_supported_kquant(a->tq) || !is_supported_kquant(a->tk) ||
+        !is_supported_kquant(a->tv) || !is_supported_kquant(a->to)) {
+        return -1;
+    }
     cudaStream_t s = (cudaStream_t)a->stream;
     int hdim = a->hidden_dim;
     int qdim = a->q_dim;
@@ -1685,7 +1719,7 @@ __declspec(dllexport) void launch_layer_attn_and_router_f16(const LayerAttnRoute
         case GGML_Q4_K: launch_q4k_gemv_f16(a->Wo, a->attn_out, a->o_out, hdim, qdim, a->stream); break;
         case GGML_Q5_K: launch_q5k_gemv_f16(a->Wo, a->attn_out, a->o_out, hdim, qdim, a->stream); break;
         case GGML_Q6_K: launch_q6k_gemv_f16(a->Wo, a->attn_out, a->o_out, hdim, qdim, a->stream); break;
-        default: break;
+        default: return -1;
     }
 
     // 6. Fused Residual Add + FFN RMSNorm
@@ -1707,6 +1741,7 @@ __declspec(dllexport) void launch_layer_attn_and_router_f16(const LayerAttnRoute
     cudaMemcpyAsync(a->out_idx_host, a->out_idx_gpu, (size_t)a->top_k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(a->out_w_host, a->out_w_gpu, (size_t)a->top_k * sizeof(float), cudaMemcpyDeviceToHost, s);
     cudaStreamSynchronize(s);
+    return 0;
 }
 
 __declspec(dllexport) void launch_dequant_q2k_f16(const void* W, void* out, int n_blocks, void* stream) {

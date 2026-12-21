@@ -714,7 +714,7 @@ struct IOPool {
     std::mutex mu;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
-    bool initialized = false;
+    std::once_flag init_flag;
     bool stop = false;
 
     const wchar_t* cur_path = nullptr;
@@ -780,12 +780,12 @@ struct IOPool {
     }
 
     void ensure_init() {
-        if (initialized) return;
-        initialized = true;
-        for (int w = 0; w < IO_POOL_WORKERS; ++w) {
-            workers[w] = std::thread(&IOPool::worker_loop, this, w);
-            workers[w].detach();
-        }
+        std::call_once(init_flag, [this]() {
+            for (int w = 0; w < IO_POOL_WORKERS; ++w) {
+                workers[w] = std::thread(&IOPool::worker_loop, this, w);
+                workers[w].detach();
+            }
+        });
     }
 
     int run(const wchar_t* path, int n_reads, const uint64_t* offsets, const uint32_t* sizes, const uint64_t* dst_ptrs) {
@@ -812,6 +812,10 @@ IOPool g_io_pool;
 HANDLE g_single_handle = INVALID_HANDLE_VALUE;
 std::wstring g_single_path;
 } // namespace
+
+__declspec(dllexport) int cpu_quant_abi_version() {
+    return 201;
+}
 
 __declspec(dllexport) int cpu_parallel_pread_batch(
     const wchar_t* path,

@@ -234,10 +234,15 @@ class Qwen3ExpertTierStore:
         g_b, u_b, d_b = sig
         ga, ua, da = self._align256(g_b), self._align256(u_b), self._align256(d_b)
         slot_bytes = ga + ua + da
-        # Size chunk <= remaining headroom (up to 32 slots) so small tests don't over-allocate unused slabs
+        # Size chunk <= remaining headroom across ALL LayerSig buckets (avoid multi-signature slab over-allocation)
         allocated_slots = len(self.hot_pool) + sum(len(v) for v in self._free_gpu_slots.values())
-        rem = max(1, self.hot_capacity - allocated_slots)
-        n_slots = min(self._slab_chunk, rem)
+        rem = self.hot_capacity - allocated_slots
+        if rem <= 0:
+            n_slots = 1
+        else:
+            n_sigs = max(1, len(set(self.layer_sigs)))
+            per_sig_chunk = max(1, self.hot_capacity // n_sigs) if n_sigs > 1 else self._slab_chunk
+            n_slots = min(self._slab_chunk, rem, per_sig_chunk)
         slab = torch.empty(n_slots * slot_bytes, dtype=torch.uint8, device=self.device)
         self._gpu_slabs.append(slab)
         for i in range(n_slots - 1, -1, -1):
@@ -632,7 +637,9 @@ class Qwen3ExpertTierStore:
             if len(self.hot_pool) < self.hot_capacity or freq >= 2:
                 if len(self.hot_pool) >= self.hot_capacity:
                     self._ensure_hot_capacity(protected)
-                self.warm_pool.move_to_end(key)
+                if key in self.warm_pool:
+                    raw_cpu = self.warm_pool.pop(key)
+                    self._release_cpu_slot(layer_idx, raw_cpu)
                 gpu_slot = self._alloc_or_reuse_gpu_slot(layer_idx)
                 gpu_slot[0].copy_(la_gpu[0], non_blocking=self.is_cuda)
                 gpu_slot[1].copy_(la_gpu[1], non_blocking=self.is_cuda)
@@ -664,6 +671,7 @@ class Qwen3ExpertTierStore:
             raw_cpu = self.warm_pool.pop(key)
             gpu_slot = self._alloc_or_reuse_gpu_slot(layer_idx)
             self._stream_into_gpu_slot(layer_idx, expert_idx, gpu_slot, src_cpu=raw_cpu, stream=None)
+            self._release_cpu_slot(layer_idx, raw_cpu)
             self.hot_pool[key] = gpu_slot
             return gpu_slot
 
@@ -752,6 +760,15 @@ class Qwen3ExpertTierStore:
                 missing_hot.append(key)
 
         missing_hot.sort()  # Sequential file-offset order across layers 0..47 -> cuts NVMe random seek stalls!
+        cold_hot_keys = [key for key in missing_hot if key not in self.warm_pool]
+        cold_hot_map: Dict[ExpertKey, ExpertRawTriple] = {}
+        if len(cold_hot_keys) > 1:
+            for start in range(0, len(cold_hot_keys), 64):
+                batch_keys = cold_hot_keys[start : start + 64]
+                batch_triples = self._read_cold_batch_cpu(batch_keys)
+                for key, raw_cpu in zip(batch_keys, batch_triples):
+                    cold_hot_map[key] = raw_cpu
+
         for key in missing_hot:
             if len(self.hot_pool) >= self.hot_capacity:
                 self._ensure_hot_capacity(protected_hot)
@@ -759,6 +776,11 @@ class Qwen3ExpertTierStore:
             if key in self.warm_pool:
                 raw_cpu = self.warm_pool.pop(key)
                 self._stream_into_gpu_slot(key[0], key[1], gpu_slot, src_cpu=raw_cpu, stream=None)
+                self._release_cpu_slot(key[0], raw_cpu)
+            elif key in cold_hot_map:
+                raw_cpu = cold_hot_map.pop(key)
+                self._stream_into_gpu_slot(key[0], key[1], gpu_slot, src_cpu=raw_cpu, stream=None)
+                self._release_cpu_slot(key[0], raw_cpu)
             else:
                 self._stream_into_gpu_slot(key[0], key[1], gpu_slot, src_cpu=None, stream=None)
             self.hot_pool[key] = gpu_slot
@@ -826,8 +848,9 @@ class Qwen3MoeTieredModel:
         # Shared Output Head + Norm pinned in Hot VRAM
         print(f"[Qwen3-30B] Loading Shared Trunk (48 Attention layers, Routers, Output Head) to {self.device.upper()}...")
         self.output_norm = self.gf.load_tensor("output_norm.weight", device=self.device, dtype=self.dtype)
-        self.output_info = self.gf.tensors["output.weight"]
-        self.output_raw = self.gf.read_tensor_bytes("output.weight", pin_memory=self.is_cuda).to(self.device)
+        out_name = "output.weight" if "output.weight" in self.gf.tensors else "token_embd.weight"
+        self.output_info = self.gf.tensors[out_name]
+        self.output_raw = self.gf.read_tensor_bytes(out_name, pin_memory=self.is_cuda).to(self.device)
 
         # Pin all 48 Attention + Norm + Router blocks in Hot VRAM
         self.trunk_layers: List[dict] = []
@@ -898,14 +921,23 @@ class Qwen3MoeTieredModel:
             self._hot_w_pin = torch.empty(self.cfg.top_k, dtype=torch.float32).pin_memory()
             self._hot_w_gpu = torch.empty(self.cfg.top_k, dtype=torch.float32, device=self.device)
 
+        _fused_qtypes = {10, 11, 12, 13, 14}
+        all_attn_supported = all(
+            tr[suf][0].ttype in _fused_qtypes
+            for tr in self.trunk_layers
+            for suf in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight")
+        )
         self._use_fused_layer_attn = (
             self.is_cuda
             and self.dtype == torch.float16
             and has_cuda_kernels()
             and self.cfg.head_dim == 128
+            and self.cfg.hidden_size % 256 == 0
+            and self.cfg.expert_ffn_dim % 256 == 0
             and (self.cfg.num_heads * self.cfg.head_dim) <= 4096
             and self.cfg.num_experts <= 128
             and 1 <= self.cfg.top_k <= 8
+            and all_attn_supported
         )
         self._layer_args: List[LayerAttnRouterArgs] = []
         if self._use_fused_layer_attn:
@@ -1291,16 +1323,18 @@ class Qwen3MoeTieredModel:
             kv_cache = Qwen3KVCache(self.cfg.num_layers)
             is_first_turn = True
 
+        safe_system = system_prompt.replace("<|im_start|>", "").replace("<|im_end|>", "")
+        safe_prompt = prompt.replace("<|im_start|>", "").replace("<|im_end|>", "")
         if is_first_turn:
             delta_text = (
-                f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
-                f"<|im_start|>user\n{prompt}<|im_end|>\n"
+                f"<|im_start|>system\n{safe_system}<|im_end|>\n"
+                f"<|im_start|>user\n{safe_prompt}<|im_end|>\n"
                 f"<|im_start|>assistant\n"
             )
         else:
             delta_text = (
                 f"<|im_end|>\n"
-                f"<|im_start|>user\n{prompt}<|im_end|>\n"
+                f"<|im_start|>user\n{safe_prompt}<|im_end|>\n"
                 f"<|im_start|>assistant\n"
             )
 

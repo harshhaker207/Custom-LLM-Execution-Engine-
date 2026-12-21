@@ -10,6 +10,7 @@ import time
 import torch
 
 from engine.hf_loader import DEFAULT_MODEL_ID, load_tiered_olmoe
+from engine.shared_utils import StreamingTextDecoder
 
 
 def format_olmoe_chat(prompt: str, system_prompt: str = "You are a helpful AI assistant.") -> str:
@@ -66,8 +67,8 @@ def run_prompt(model, store, tokenizer, model_cfg, prompt: str, max_tokens: int,
         eos_ids.add(endoftext_id)
 
     print("\nAssistant: ", end="", flush=True)
-    generated_ids = []
-    prev_text = ""
+    decoder = StreamingTextDecoder(tokenizer)
+    full_parts = []
     prefill_ms = 0.0
     decode_ms = 0.0
     decode_tokens = 0
@@ -84,16 +85,18 @@ def run_prompt(model, store, tokenizer, model_cfg, prompt: str, max_tokens: int,
             decode_ms += step_info["step_ms"]
             decode_tokens += 1
 
-        generated_ids.append(tok_id)
-        full_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
-        delta = full_text[len(prev_text):]
+        delta = decoder.push(tok_id)
         if delta:
             print(delta, end="", flush=True)
-            prev_text = full_text
+            full_parts.append(delta)
+            tail_check = "".join(full_parts[-8:])
+            # Safety stop if chat turn marker appears
+            if "<|user|>" in tail_check or "<|endoftext|>" in tail_check:
+                break
 
-        # Safety stop if chat turn marker appears
-        if "<|user|>" in full_text or "<|endoftext|>" in full_text:
-            break
+    tail = decoder.flush()
+    if tail:
+        print(tail, end="", flush=True)
 
     print()
     print_telemetry(store, decode_tokens, prefill_ms, decode_ms)

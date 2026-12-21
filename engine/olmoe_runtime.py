@@ -198,14 +198,21 @@ class OlmoeAttention(nn.Module):
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
         if kv_cache is not None:
+            past_len = kv_cache.seq_lens[self.layer_idx]
             k, v = kv_cache.update(self.layer_idx, k, v)
+        else:
+            past_len = 0
 
         k = repeat_kv(k, self.num_kv_groups)
         v = repeat_kv(v, self.num_kv_groups)
 
-        # Causal mask is needed during multi-token prefill; single-token decode attends to all past keys
-        is_causal = q_len > 1
-        attn_output = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+        # Offset causal bool mask is required for multi-token prefill when past KV entries exist
+        if q_len > 1 and past_len > 0:
+            total_len = past_len + q_len
+            attn_mask = torch.ones((q_len, total_len), dtype=torch.bool, device=q.device).tril(diagonal=past_len)
+            attn_output = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+        else:
+            attn_output = F.scaled_dot_product_attention(q, k, v, is_causal=(q_len > 1))
         attn_output = attn_output.transpose(1, 2).contiguous().view(bsz, q_len, self.hidden_size)
         return self.o_proj(attn_output)
 

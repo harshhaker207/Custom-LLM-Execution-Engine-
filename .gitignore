@@ -14,8 +14,9 @@ __pycache__/
 *.so
 *.pdb
 
-# GGUF model weights & downloads
+# GGUF & Voice model weights & downloads
 models_gguf/
+models_voice/
 *.gguf
 *.gguf.part
 *.part.json
@@ -32,6 +33,7 @@ chat_history.json.bak
 ui_prefs.json
 ui_prefs.json.bak
 storage_cold_pool/
+chat_memories/
 expert_profiles.json
 user_memory.json
 *.log

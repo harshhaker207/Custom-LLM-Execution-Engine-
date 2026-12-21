@@ -143,7 +143,7 @@ def write_synthetic_qwen3moe_gguf(path: Path):
 
 
 def run_test():
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         gguf_path = Path(tmp) / "test_qwen3moe.gguf"
         write_synthetic_qwen3moe_gguf(gguf_path)
 
@@ -175,18 +175,33 @@ def run_test():
             assert not plan1.used_learned_profile
             model.store.apply_cpu_plan(plan1)
 
-            # KV cache equivalence test
+            # KV cache equivalence test (clone logits_full because forward_step reuses self._logits_out)
             toks = [1, 2, 3, 4, 5]
             kv_full = Qwen3KVCache(model.cfg.num_layers)
-            logits_full = model.forward_step(toks, kv_full)
+            logits_full = model.forward_step(toks, kv_full).clone()
 
             kv_inc = Qwen3KVCache(model.cfg.num_layers)
             _ = model.forward_step(toks[:4], kv_inc)
-            logits_inc = model.forward_step(toks[4:], kv_inc)
+            logits_inc = model.forward_step(toks[4:], kv_inc).clone()
 
             diff = (logits_full - logits_inc).abs().max().item()
             print(f"[Qwen3MoE Test] KV-Cache vs Full Forward Max Diff: {diff:.2e}")
             assert diff < 1e-2, f"KV cache diff too large: {diff}"
+
+            # ChunkedKVCache chunk-boundary test (cur_len == cap fallback path)
+            from engine.shared_utils import ChunkedKVCache
+            chunk_kv = ChunkedKVCache(num_layers=1, chunk_size=4)
+            k_a = torch.randn((1, 2, 4, 8), dtype=torch.float16, device=model.device)
+            v_a = torch.randn((1, 2, 4, 8), dtype=torch.float16, device=model.device)
+            k_all, v_all = chunk_kv.update(0, k_a, v_a)
+            assert chunk_kv.k_bufs[0].shape[2] == 4 and chunk_kv.seq_lens[0] == 4
+            k_b = torch.randn((1, 2, 1, 8), dtype=torch.float16, device=model.device)
+            v_b = torch.randn((1, 2, 1, 8), dtype=torch.float16, device=model.device)
+            k_all2, v_all2 = chunk_kv.update(0, k_b, v_b)
+            assert chunk_kv.k_bufs[0].shape[2] == 8 and chunk_kv.seq_lens[0] == 5
+            assert torch.equal(k_all2[:, :, :4, :], k_a) and torch.equal(k_all2[:, :, 4:, :], k_b)
+            assert torch.equal(v_all2[:, :, :4, :], v_a) and torch.equal(v_all2[:, :, 4:, :], v_b)
+            print("[Qwen3MoE Test] ChunkedKVCache chunk-boundary expansion OK")
 
             # Streaming generation test (discovers experts on demand via hybrid GPU+CPU AVX2, then records profile)
             gen = [t for t, _ in model.stream_generate("write python code", max_new_tokens=5, temperature=0.0)]
@@ -263,6 +278,26 @@ def run_test():
             print("[Qwen3MoE Test] ALL CHECKS PASSED!")
         finally:
             model.close()
+
+        # Verify enable_lookahead=True keeps hot_pool and warm_pool disjoint without KeyError
+        model_la = Qwen3MoeTieredModel(gguf_path, hot_experts=8, warm_experts=8, prewarm=False)
+        try:
+            model_la.store.enable_lookahead = True
+            model_la.store.ensure_lookahead_banks()
+            # Force warm -> hot promotion through acquire_expert across repeated accesses
+            for step in range(8):
+                for l in range(model_la.cfg.num_layers):
+                    for e in (0, 1, 2, 3, 4, 5, 6, 7):
+                        model_la.store.acquire_expert(l, e, protected_eids=[e])
+                        assert set(model_la.store.hot_pool.keys()).isdisjoint(set(model_la.store.warm_pool.keys())), (
+                            "Hot & Warm pools became overlapping with enable_lookahead=True!"
+                        )
+            gen_la = [t for t, _ in model_la.stream_generate("write python code", max_new_tokens=4, temperature=0.0)]
+            assert len(gen_la) == 4
+            assert set(model_la.store.hot_pool.keys()).isdisjoint(set(model_la.store.warm_pool.keys()))
+            print("[Qwen3MoE Test] enable_lookahead=True disjointness check OK")
+        finally:
+            model_la.close()
 
 
 if __name__ == "__main__":

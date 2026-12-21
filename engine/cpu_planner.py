@@ -12,6 +12,7 @@ Runs on the CPU whenever a user question arrives to decide:
 
 import ctypes
 import json
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -166,16 +167,47 @@ class CPUExpertPlanner:
             },
         }
 
+    def _is_valid_expert_key_str(self, key_str: str) -> bool:
+        try:
+            l_s, e_s = key_str.split(":")
+            lid, eid = int(l_s), int(e_s)
+            return 0 <= lid < self.num_layers and 0 <= eid < self.num_experts
+        except (ValueError, AttributeError):
+            return False
+
     def _load_profiles(self):
         if not self.profile_path.exists():
             return
         try:
-            self.profiles = json.loads(self.profile_path.read_text(encoding="utf-8"))
+            raw = json.loads(self.profile_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                self.profiles = {}
+                return
+            cleaned: Dict[str, dict] = {}
+            for cat, entry in raw.items():
+                if not isinstance(entry, dict):
+                    continue
+                counts = entry.get("counts", {})
+                if not isinstance(counts, dict):
+                    counts = {}
+                valid_counts = {
+                    k: v
+                    for k, v in counts.items()
+                    if self._is_valid_expert_key_str(k) and isinstance(v, (int, float))
+                }
+                if valid_counts or entry.get("samples", 0) == 0:
+                    cleaned[cat] = {
+                        "samples": int(entry.get("samples", 0)),
+                        "counts": valid_counts,
+                    }
+            self.profiles = cleaned
         except Exception:
             self.profiles = {}
 
     def _save_profiles(self):
-        self.profile_path.write_text(json.dumps(self.profiles, indent=2), encoding="utf-8")
+        tmp_path = self.profile_path.with_name(self.profile_path.name + ".tmp")
+        tmp_path.write_text(json.dumps(self.profiles, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.profile_path)
 
     def _infer_sub_branch(self, category: str, low_prompt: str) -> str:
         rules = self._sub_branch_rules.get(category)
@@ -259,6 +291,7 @@ class CPUExpertPlanner:
         complexity: str,
         current_hot_count: int,
         current_warm_count: int,
+        kv_reserve_gb: float = 0.35,
     ) -> Tuple[int, int, float, float, float, float]:
         """
         Aggressively fills GPU VRAM first (~7.6 GB used out of an 8.0 GB GPU, keeping ~0.40 GB
@@ -269,9 +302,9 @@ class CPUExpertPlanner:
         free_vram_gb, total_vram_gb = get_gpu_vram_gb()
         free_ram_gb, _ = get_system_memory_gb()
 
-        # Target ~7.60 GB total utilization on an 8 GB GPU (keep >= vram_safety_headroom_gb free)
+        # Target safe GPU utilization (keep >= vram_safety_headroom_gb + kv_reserve_gb free)
         # Note: free_vram_gb already reflects live Windows WDDM + pinned Shared Trunk usage.
-        vram_headroom = self.vram_safety_headroom_gb
+        vram_headroom = self.vram_safety_headroom_gb + max(0.0, kv_reserve_gb)
         effective_vram_mb = max(256.0, (free_vram_gb - vram_headroom) * 1024.0 + current_hot_count * self.expert_mb)
         hw_max_hot = int(effective_vram_mb // self.expert_mb)
 
@@ -356,6 +389,8 @@ class CPUExpertPlanner:
                 raw_counts: Dict[str, float] = self.profiles[p_name]["counts"]
                 max_prof = max(raw_counts.values()) if raw_counts else 1.0
                 for key_str, val in raw_counts.items():
+                    if not self._is_valid_expert_key_str(key_str):
+                        continue
                     l_s, e_s = key_str.split(":")
                     agg_scores[(int(l_s), int(e_s))] += p_weight * (val / max_prof)
 

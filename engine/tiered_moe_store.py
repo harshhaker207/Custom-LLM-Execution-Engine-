@@ -283,7 +283,10 @@ class MultiLayerTieredStore:
             # If this expert was prefetched asynchronously, wait only for its DMA event
             if key in self._inflight_events:
                 ev = self._inflight_events.pop(key)
-                torch.cuda.current_stream().wait_event(ev)
+                cur_stream = torch.cuda.current_stream()
+                cur_stream.wait_event(ev)
+                for t in self.hot_pool[key]:
+                    t.record_stream(cur_stream)
                 self.stats["prefetch_hits"] += 1
             self.hot_pool.move_to_end(key)
             self.stats["hot_hits"] += 1

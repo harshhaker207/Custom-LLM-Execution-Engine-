@@ -5,13 +5,17 @@ Stores user facts, preferences, and recent session summaries in a local JSON fil
 """
 
 import json
+import os
 import re
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 DEFAULT_MEMORY_PATH = Path("user_memory.json")
+_CONTROL_TOKEN_RE = re.compile(
+    r"<\|(?:im_start|im_end|eot_id|start_header_id|end_header_id)\|>"
+)
 
 
 class LongTermMemory:
@@ -21,14 +25,21 @@ class LongTermMemory:
     """
     _SINGLETON_CATS = {"name", "age", "location", "role"}
 
-    def __init__(self, path: Path = DEFAULT_MEMORY_PATH):
-        self.path = Path(path)
+    def __init__(self, path: Optional[Path] = DEFAULT_MEMORY_PATH):
+        self.path: Optional[Path] = Path(path) if path is not None else None
         self.facts: List[Dict[str, str]] = []
         self.recent_summaries: List[str] = []
-        self._load()
+        if self.path is not None:
+            self._load()
+
+    def bind_path(self, path: Path, save: bool = True):
+        """Attach this memory instance to a persistent per-chat JSON path."""
+        self.path = Path(path)
+        if save and (self.facts or self.recent_summaries):
+            self._save()
 
     def _load(self):
-        if not self.path.exists():
+        if self.path is None or not self.path.exists():
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -38,16 +49,25 @@ class LongTermMemory:
             self.facts = []
             self.recent_summaries = []
 
+    @staticmethod
+    def _strip_control_tokens(text: str) -> str:
+        return _CONTROL_TOKEN_RE.sub("", text)
+
     def _save(self):
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "facts": self.facts,
             "recent_summaries": self.recent_summaries[-10:],
         }
-        self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp_path = self.path.with_name(self.path.name + ".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, self.path)
 
     def add_fact(self, category: str, text: str) -> bool:
         """Adds or updates a user fact. Returns True if newly added or updated."""
-        cleaned = text.strip().rstrip(".")
+        cleaned = self._strip_control_tokens(text).strip().rstrip(".")
         if not cleaned:
             return False
 
@@ -196,16 +216,16 @@ class LongTermMemory:
 
         lines = [base_prompt, "", "Long-term memory about the user (use naturally when relevant):"]
         for f in selected_facts:
-            lines.append(f"- {f['text']}")
+            lines.append(f"- {self._strip_control_tokens(f['text'])}")
         if self.recent_summaries:
             lines.append("")
             lines.append("Recent past session topics:")
             for s in self.recent_summaries[-3:]:
-                lines.append(f"- {s}")
+                lines.append(f"- {self._strip_control_tokens(s)}")
         return "\n".join(lines)
 
     def add_session_summary(self, summary: str):
-        s = summary.strip()
+        s = self._strip_control_tokens(summary).strip()
         if not s:
             return
         if not self.recent_summaries or self.recent_summaries[-1] != s:

@@ -20,7 +20,7 @@ from engine.gguf_loader import (
     GGML_TYPE_F32,
     GGUFTensorInfo,
     GGUFMmapFile,
-    dequantize_q4_k,
+    dequantize_tensor,
 )
 from engine.shared_utils import ChunkedKVCache, fast_sample_token, rms_norm, sdpa_gqa
 
@@ -301,9 +301,10 @@ class MllamaTieredModel:
         )
         self.inv_freq = base_inv / rope_freqs
 
-        # Zero-VRAM token_embd in CPU RAM (295 MB)
+        # Zero-VRAM token_embd in CPU RAM
+        self.embd_info = self.gf.tensors["token_embd.weight"]
         self.embd_raw_cpu = self.gf.read_tensor_bytes("token_embd.weight", pin_memory=False)
-        self.embd_row_bytes = (self.cfg.hidden_size // 256) * 144
+        self.embd_row_bytes = self.embd_info.nbytes // self.embd_info.torch_shape[0]
 
         # Pin output_norm (FP16) and quantized output.weight (Q6_K, 431 MB!) in Hot VRAM
         print(f"[Mllama] Loading Shared Output Head (Q6_K, 431 MB) onto {self.device.upper()} VRAM...")
@@ -324,7 +325,14 @@ class MllamaTieredModel:
             for tid in input_ids
         ]
         raw = torch.cat(chunks, dim=0).to(self.device)
-        emb = dequantize_q4_k(raw, (len(input_ids), self.cfg.hidden_size), dtype=self.dtype)
+        slice_info = GGUFTensorInfo(
+            name=self.embd_info.name,
+            dims=(self.cfg.hidden_size, len(input_ids)),
+            ttype=self.embd_info.ttype,
+            offset=0,
+            nbytes=raw.numel(),
+        )
+        emb = dequantize_tensor(raw, slice_info, dtype=self.dtype)
         return emb.unsqueeze(0)
 
     def _compute_rope(self, past_len: int, seq_len: int) -> Tuple[torch.Tensor, torch.Tensor]:

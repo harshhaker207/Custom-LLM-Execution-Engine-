@@ -308,6 +308,11 @@
               <input type="file" id="folderPicker" webkitdirectory directory multiple hidden />
             </div>
             <textarea id="promptInput" rows="1" placeholder="Message Local MoE Studio... (Enter to send, Shift+Enter for new line)"></textarea>
+            <button class="call-btn" id="callBtn" type="button" title="Start voice call" aria-label="Start voice call">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>
+              </svg>
+            </button>
             <button class="send-btn" id="sendBtn" type="button" title="Send message" aria-label="Send message" disabled>
               <svg id="sendIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M5 12h14M12 5l7 7-7 7"/>
@@ -380,9 +385,77 @@
               <div class="setting-sub" style="margin-bottom:4px;">Base System Prompt</div>
               <textarea class="field-textarea" id="setSystemPrompt" rows="2">You are a helpful AI assistant.</textarea>
             </div>
-            <div style="display:flex; justify-content:flex-end;">
-              <button class="btn-primary" id="saveFeaturesBtn" type="button">Save Settings</button>
+          </div>
+
+          <div class="setting-card" id="voiceSettingsCard">
+            <div class="setting-row">
+              <div class="setting-label">Voice / Call</div>
+              <button class="btn-link" id="refreshVoiceStatusBtn" type="button">Refresh status</button>
             </div>
+            <div class="voice-status-line" id="voiceStatusLine">Checking voice backends…</div>
+            <div class="field-grid">
+              <div>
+                <div class="setting-sub">Whisper STT Model</div>
+                <select class="field-input" id="voiceSttModel">
+                  <option value="tiny.en">tiny.en (Fastest)</option>
+                  <option value="base.en" selected>base.en (Balanced)</option>
+                  <option value="medium.en">medium.en (Accurate)</option>
+                </select>
+              </div>
+              <div>
+                <div class="setting-sub">TTS Backend</div>
+                <select class="field-input" id="voiceTtsBackend">
+                  <option value="auto" selected>auto (Recommended)</option>
+                  <option value="kokoro">kokoro</option>
+                  <option value="piper">piper</option>
+                  <option value="pyttsx3">pyttsx3</option>
+                  <option value="browser">browser (Web Speech)</option>
+                </select>
+              </div>
+              <div>
+                <div class="setting-sub">Voice Name (optional)</div>
+                <input class="field-input" type="text" id="voiceTtsVoice" list="kokoroVoicesList" placeholder="e.g. af_heart" />
+                <datalist id="kokoroVoicesList">
+                  <option value="af_heart">American Female — Heart (warm default)</option>
+                  <option value="af_bella">American Female — Bella</option>
+                  <option value="af_sarah">American Female — Sarah</option>
+                  <option value="af_nicole">American Female — Nicole</option>
+                  <option value="am_michael">American Male — Michael</option>
+                  <option value="am_adam">American Male — Adam</option>
+                  <option value="bf_emma">British Female — Emma</option>
+                  <option value="bm_george">British Male — George</option>
+                </datalist>
+              </div>
+              <div>
+                <div class="setting-sub">Silence Timeout (400 - 4000 ms)</div>
+                <input class="field-input" type="number" id="voiceSilenceMs" min="400" max="4000" step="50" value="1100" />
+              </div>
+            </div>
+            <div class="param-group">
+              <div class="param-label">
+                <span>Speech Rate</span>
+                <span class="param-val" id="voiceTtsSpeedVal">1.00&times;</span>
+              </div>
+              <input type="range" id="voiceTtsSpeed" min="0.75" max="1.5" step="0.05" value="1.0" aria-label="Speech Rate" />
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Auto-send on silence</div>
+                <div class="setting-sub">Automatically stop &amp; transcribe when you pause speaking</div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="voiceAutoSend" checked />
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Barge-in interrupt</div>
+                <div class="setting-sub">Stop assistant speech automatically when you start speaking</div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="voiceBargeIn" checked />
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:flex-end;">
+            <button class="btn-primary" id="saveFeaturesBtn" type="button">Save Settings</button>
           </div>
         </div>
 
@@ -519,6 +592,74 @@
   <!-- Full-Size Photo Lightbox -->
   <div class="lightbox-backdrop" id="imageLightbox">
     <img class="lightbox-img" id="lightboxImg" alt="Full preview" />
+  </div>
+
+  <!-- Voice Call Overlay -->
+  <div class="voice-call-overlay" id="voice-call-overlay" role="dialog" aria-label="Voice Call" aria-hidden="true" data-voice-state="idle">
+    <div class="voice-overlay-head">
+      <div class="voice-overlay-title">
+        <span class="voice-live-dot"></span>
+        <span>Voice Call</span>
+      </div>
+      <span class="voice-backend-badge" id="voiceBackendBadge">AUTO</span>
+    </div>
+
+    <div class="voice-orb-stage">
+      <div class="voice-orb idle" id="voiceOrb" style="--voice-level: 0;">
+        <div class="voice-orb-ring"></div>
+        <div class="voice-orb-core">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" y1="19" x2="12" y2="23"/>
+            <line x1="8" y1="23" x2="16" y2="23"/>
+          </svg>
+        </div>
+      </div>
+      <div class="voice-state-label" id="voiceStateLabel">Ready</div>
+      <div class="voice-state-sub" id="voiceStateSub">Starting microphone…</div>
+    </div>
+
+    <div class="voice-transcripts">
+      <div class="voice-transcript-row">
+        <span class="voice-transcript-tag">You</span>
+        <div class="voice-transcript-text placeholder" id="voiceUserTranscript">Speak naturally — I'm listening…</div>
+      </div>
+      <div class="voice-transcript-row">
+        <span class="voice-transcript-tag ai">AI</span>
+        <div class="voice-transcript-text placeholder" id="voiceAssistantTranscript">—</div>
+      </div>
+    </div>
+
+    <div class="voice-controls">
+      <button class="voice-ctrl-btn primary" id="voiceSendNowBtn" type="button" title="Stop recording and send now" disabled>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>
+        </svg>
+        <span>Send Now</span>
+      </button>
+      <button class="voice-ctrl-btn" id="voiceMuteBtn" type="button" title="Mute microphone" aria-pressed="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="1" y1="1" x2="23" y2="23"/>
+          <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/>
+          <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/>
+        </svg>
+        <span id="voiceMuteLabel">Mute</span>
+      </button>
+      <button class="voice-ctrl-btn" id="voiceInterruptBtn" type="button" title="Interrupt speech and listen" disabled>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+          <rect x="6" y="6" width="12" height="12" rx="2"/>
+        </svg>
+        <span>Interrupt</span>
+      </button>
+      <button class="voice-ctrl-btn danger" id="voiceHangupBtn" type="button" title="Hang up call">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/>
+          <line x1="23" y1="1" x2="1" y2="23"/>
+        </svg>
+        <span>Hang Up</span>
+      </button>
+    </div>
   </div>
 
   <!-- Toast Stack -->
