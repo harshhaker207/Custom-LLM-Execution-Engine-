@@ -428,6 +428,9 @@ class VoiceEngine:
 
         self._whisper_model: Any = None
         self._loaded_whisper_model: Optional[str] = None
+        self._last_stt_time: float = 0.0
+
+        self._tts_cancel_gen: int = 0
 
         self._kokoro: Any = None
         self._kokoro_paths: Optional[Tuple[str, str]] = None
@@ -529,11 +532,13 @@ class VoiceEngine:
     def _get_whisper_model(self, model_name: str) -> Any:
         with self._lock:
             if self._whisper_model is not None and self._loaded_whisper_model == model_name:
+                self._last_stt_time = time.monotonic()
                 return self._whisper_model
 
             if self._whisper_model is not None:
                 self._whisper_model = None
                 self._loaded_whisper_model = None
+                self._last_stt_time = 0.0
                 gc.collect()
 
             try:
@@ -543,10 +548,46 @@ class VoiceEngine:
                     "faster-whisper is not installed. Install it with: pip install faster-whisper"
                 ) from exc
 
-            model = WhisperModel(model_name, device="cpu", compute_type="int8")
+            cpu_threads = max(1, min(6, (os.cpu_count() or 4) // 2))
+            model = WhisperModel(
+                model_name,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=cpu_threads,
+            )
             self._whisper_model = model
             self._loaded_whisper_model = model_name
+            self._last_stt_time = time.monotonic()
             return model
+
+    def unload_whisper(self) -> bool:
+        """Evict the cached Whisper model to free RAM. Returns True if one was loaded."""
+        with self._lock:
+            if self._whisper_model is None:
+                return False
+            self._whisper_model = None
+            self._loaded_whisper_model = None
+            self._last_stt_time = 0.0
+            gc.collect()
+            return True
+
+    def maybe_unload_idle_whisper(self, idle_seconds: float = 300.0) -> bool:
+        """Evict the cached Whisper model if idle for at least ``idle_seconds``."""
+        with self._lock:
+            if self._whisper_model is None:
+                return False
+            if (time.monotonic() - self._last_stt_time) < idle_seconds:
+                return False
+            self._whisper_model = None
+            self._loaded_whisper_model = None
+            self._last_stt_time = 0.0
+            gc.collect()
+            return True
+
+    def cancel_tts(self) -> None:
+        """Cancel any pending or in-flight TTS synthesis."""
+        with self._lock:
+            self._tts_cancel_gen += 1
 
     def transcribe_bytes(
         self,
@@ -566,33 +607,49 @@ class VoiceEngine:
         safe_ext = _sanitize_ext(ext)
         t0 = time.perf_counter()
 
+        def _collect_text(segments: Any) -> str:
+            parts = []
+            for seg in segments:
+                chunk = getattr(seg, "text", "")
+                if chunk and chunk.strip():
+                    parts.append(chunk.strip())
+            return " ".join(parts)
+
         with self._stt_lock:
             model = self._get_whisper_model(model_name)
 
-            tmp_path: Optional[str] = None
             try:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=safe_ext) as tmp:
-                    tmp.write(audio_bytes)
-                    tmp_path = tmp.name
-
                 segments, _info = model.transcribe(
-                    tmp_path,
+                    io.BytesIO(audio_bytes),
                     beam_size=1,
                     vad_filter=True,
                     language="en",
                 )
-                parts = []
-                for seg in segments:
-                    chunk = getattr(seg, "text", "")
-                    if chunk and chunk.strip():
-                        parts.append(chunk.strip())
-                text = " ".join(parts)
+                text = _collect_text(segments)
+            except Exception:
+                tmp_path: Optional[str] = None
+                try:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=safe_ext) as tmp:
+                        tmp.write(audio_bytes)
+                        tmp_path = tmp.name
+
+                    segments, _info = model.transcribe(
+                        tmp_path,
+                        beam_size=1,
+                        vad_filter=True,
+                        language="en",
+                    )
+                    text = _collect_text(segments)
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
             finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+                with self._lock:
+                    if self._whisper_model is not None:
+                        self._last_stt_time = time.monotonic()
 
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
@@ -653,9 +710,19 @@ class VoiceEngine:
                 self._piper_model_path = path_str
             piper_voice = self._piper_voice
 
+        length_scale = 1.0 / speed
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wav_file:
-            piper_voice.synthesize(text, wav_file)
+            try:
+                from piper.config import SynthesisConfig
+
+                syn_config = SynthesisConfig(length_scale=length_scale)
+                piper_voice.synthesize(text, wav_file, syn_config=syn_config)
+            except (ImportError, TypeError):
+                try:
+                    piper_voice.synthesize(text, wav_file, length_scale=length_scale)
+                except TypeError:
+                    piper_voice.synthesize(text, wav_file)
         return buf.getvalue()
 
     def _synth_pyttsx3(self, text: str, voice: str, speed: float) -> bytes:
@@ -727,24 +794,37 @@ class VoiceEngine:
 
         clamped_speed = max(0.5, min(2.0, float(speed)))
 
+        with self._lock:
+            gen = self._tts_cancel_gen
+
         with self._tts_lock:
+            with self._lock:
+                if self._tts_cancel_gen != gen:
+                    raise RuntimeError("TTS cancelled")
+
             if backend == "auto":
                 status = self.get_status()
                 if status["kokoro_ready"]:
-                    return self._synth_kokoro(clean_text, voice, clamped_speed), "kokoro"
-                if status["piper_ready"]:
-                    return self._synth_piper(clean_text, voice, clamped_speed), "piper"
-                if status["pyttsx3"]:
-                    return self._synth_pyttsx3(clean_text, voice, clamped_speed), "pyttsx3"
-                raise RuntimeError(
-                    "No local TTS backend is available. Install kokoro-onnx, piper-tts, or pyttsx3."
-                )
+                    wav_bytes, backend_used = self._synth_kokoro(clean_text, voice, clamped_speed), "kokoro"
+                elif status["piper_ready"]:
+                    wav_bytes, backend_used = self._synth_piper(clean_text, voice, clamped_speed), "piper"
+                elif status["pyttsx3"]:
+                    wav_bytes, backend_used = self._synth_pyttsx3(clean_text, voice, clamped_speed), "pyttsx3"
+                else:
+                    raise RuntimeError(
+                        "No local TTS backend is available. Install kokoro-onnx, piper-tts, or pyttsx3."
+                    )
+            elif backend == "kokoro":
+                wav_bytes, backend_used = self._synth_kokoro(clean_text, voice, clamped_speed), "kokoro"
+            elif backend == "piper":
+                wav_bytes, backend_used = self._synth_piper(clean_text, voice, clamped_speed), "piper"
+            elif backend == "pyttsx3":
+                wav_bytes, backend_used = self._synth_pyttsx3(clean_text, voice, clamped_speed), "pyttsx3"
+            else:
+                raise RuntimeError(f"Unsupported TTS backend: {backend}")
 
-            if backend == "kokoro":
-                return self._synth_kokoro(clean_text, voice, clamped_speed), "kokoro"
-            if backend == "piper":
-                return self._synth_piper(clean_text, voice, clamped_speed), "piper"
-            if backend == "pyttsx3":
-                return self._synth_pyttsx3(clean_text, voice, clamped_speed), "pyttsx3"
+            with self._lock:
+                if self._tts_cancel_gen != gen:
+                    raise RuntimeError("TTS cancelled")
 
-        raise RuntimeError(f"Unsupported TTS backend: {backend}")
+            return wav_bytes, backend_used

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -22,13 +25,23 @@ class _FakeSegment:
 
 class _FakeWhisperModel:
     last_init = None
+    last_cpu_threads = None
     last_transcribe_kwargs = None
+    last_transcribe_source = None
 
-    def __init__(self, model_name: str, device: str = "cpu", compute_type: str = "int8") -> None:
+    def __init__(
+        self,
+        model_name: str,
+        device: str = "cpu",
+        compute_type: str = "int8",
+        cpu_threads: int = 0,
+    ) -> None:
         _FakeWhisperModel.last_init = (model_name, device, compute_type)
+        _FakeWhisperModel.last_cpu_threads = cpu_threads
         self.model_name = model_name
 
-    def transcribe(self, path: str, **kwargs):
+    def transcribe(self, source, **kwargs):
+        _FakeWhisperModel.last_transcribe_source = source
         _FakeWhisperModel.last_transcribe_kwargs = dict(kwargs)
         return [_FakeSegment("Hello world."), _FakeSegment("  Voice test  ")], {"language": "en"}
 
@@ -117,6 +130,8 @@ class TestVoiceEngine(unittest.TestCase):
         self.assertEqual(result["model"], "tiny.en")
         self.assertIsInstance(result["duration_ms"], float)
         self.assertEqual(_FakeWhisperModel.last_init, ("tiny.en", "cpu", "int8"))
+        expected_threads = max(1, min(6, (os.cpu_count() or 4) // 2))
+        self.assertEqual(_FakeWhisperModel.last_cpu_threads, expected_threads)
         self.assertEqual(
             _FakeWhisperModel.last_transcribe_kwargs,
             {"beam_size": 1, "vad_filter": True, "language": "en"},
@@ -144,6 +159,71 @@ class TestVoiceEngine(unittest.TestCase):
         self.assertGreater(len(wav_bytes), 44)
         self.assertEqual(wav_bytes[:4], b"RIFF")
         self.assertEqual(wav_bytes[8:12], b"WAVE")
+
+    def test_unload_whisper(self) -> None:
+        engine = VoiceEngine()
+        self.assertFalse(engine.unload_whisper())
+
+        fake_mod = types.SimpleNamespace(WhisperModel=_FakeWhisperModel)
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake_mod}):
+            engine.transcribe_bytes(b"fake-audio-bytes", ext=".wav", model_name="tiny.en")
+        self.assertEqual(engine.get_status()["loaded_whisper_model"], "tiny.en")
+
+        self.assertTrue(engine.unload_whisper())
+        self.assertIsNone(engine.get_status()["loaded_whisper_model"])
+        self.assertFalse(engine.unload_whisper())
+
+    def test_maybe_unload_idle_whisper(self) -> None:
+        engine = VoiceEngine()
+        self.assertFalse(engine.maybe_unload_idle_whisper(idle_seconds=0.0))
+
+        fake_mod = types.SimpleNamespace(WhisperModel=_FakeWhisperModel)
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake_mod}):
+            engine.transcribe_bytes(b"fake-audio-bytes", ext=".wav", model_name="tiny.en")
+
+        # Not idle yet
+        self.assertFalse(engine.maybe_unload_idle_whisper(idle_seconds=300.0))
+        self.assertEqual(engine.get_status()["loaded_whisper_model"], "tiny.en")
+
+        # Simulate elapsed idle time
+        engine._last_stt_time = time.monotonic() - 301.0
+        self.assertTrue(engine.maybe_unload_idle_whisper(idle_seconds=300.0))
+        self.assertIsNone(engine.get_status()["loaded_whisper_model"])
+        self.assertFalse(engine.maybe_unload_idle_whisper(idle_seconds=300.0))
+
+    def test_cancel_tts_before_and_during_synthesis(self) -> None:
+        engine = VoiceEngine()
+        errors = []
+
+        # Cancel while waiting to acquire _tts_lock
+        engine._tts_lock.acquire()
+        try:
+            def _run_waiting() -> None:
+                try:
+                    engine.synthesize_wav("Hello world", backend="pyttsx3")
+                except Exception as exc:
+                    errors.append(exc)
+
+            t = threading.Thread(target=_run_waiting)
+            t.start()
+            time.sleep(0.05)
+            engine.cancel_tts()
+        finally:
+            engine._tts_lock.release()
+        t.join(timeout=2.0)
+
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], RuntimeError)
+        self.assertIn("cancelled", str(errors[0]).lower())
+
+        # Cancel during synthesis before returning bytes
+        def _fake_synth(text: str, voice: str, speed: float) -> bytes:
+            engine.cancel_tts()
+            return b"RIFFdataWAVE"
+
+        with mock.patch.object(engine, "_synth_pyttsx3", side_effect=_fake_synth):
+            with self.assertRaisesRegex(RuntimeError, "TTS cancelled"):
+                engine.synthesize_wav("Hello again", backend="pyttsx3")
 
 
 if __name__ == "__main__":

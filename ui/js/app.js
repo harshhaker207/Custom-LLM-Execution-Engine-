@@ -21,7 +21,10 @@ import {
   sendPrompt,
   setButtonMode,
   closeAttachMenu,
+  closeExportMenu,
   closeLightbox,
+  getLastSentPrompt,
+  autoResizeComposer,
   updateVisionWarnBar,
   updateWelcomeState,
 } from "./chat.js";
@@ -630,6 +633,58 @@ function initSidebarAndControls() {
 
 function initGlobalEscapeAndVisibility() {
   document.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+    const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!(e.target && e.target.isContentEditable);
+
+    // ArrowUp when #promptInput is focused and empty: recall last sent user prompt
+    if (e.key === "ArrowUp" && e.target === $("promptInput") && !$("promptInput").value) {
+      const prev = getLastSentPrompt();
+      if (prev) {
+        e.preventDefault();
+        const pi = $("promptInput");
+        pi.value = prev;
+        autoResizeComposer();
+        try { pi.setSelectionRange(prev.length, prev.length); } catch { /* ignore */ }
+      }
+      return;
+    }
+
+    // Global Ctrl/Meta shortcuts
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const key = (e.key || "").toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        const sidebar = $("sidebar");
+        if (sidebar && sidebar.classList.contains("collapsed")) {
+          sidebar.classList.remove("collapsed");
+          saveUiPrefsPartial({ sidebar_collapsed: false });
+        }
+        const searchEl = $("chatSearchInput");
+        if (searchEl) {
+          searchEl.focus();
+          searchEl.select();
+        }
+        return;
+      }
+      if (!inEditable) {
+        if (key === "n") {
+          e.preventDefault();
+          $("newChatBtn")?.click();
+          return;
+        }
+        if (key === "b") {
+          e.preventDefault();
+          $("toggleSidebarBtn")?.click();
+          return;
+        }
+        if (key === "m") {
+          e.preventDefault();
+          $("callBtn")?.click();
+          return;
+        }
+      }
+    }
+
     if (e.key !== "Escape") return;
     // Unified Escape priority stack: lightbox -> popovers -> inline rename -> settings modal -> stop generation
     if ($("imageLightbox").classList.contains("open")) {
@@ -638,6 +693,10 @@ function initGlobalEscapeAndVisibility() {
     }
     if ($("modelSwitcherMenu").classList.contains("open")) {
       closeModelSwitcherMenu();
+      return;
+    }
+    if ($("exportChatMenu")?.classList.contains("open")) {
+      closeExportMenu();
       return;
     }
     if ($("attachMenu").classList.contains("open")) {

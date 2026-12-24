@@ -5,6 +5,7 @@
 #include <immintrin.h>
 #include <stdint.h>
 #include <math.h>
+#include <string.h>
 #include <omp.h>
 #include <vector>
 #include <string>
@@ -360,37 +361,67 @@ struct CpuQ8Vec {
     }
 };
 
+static inline float hmax256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehdup_ps(m));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    return _mm_cvtss_f32(m);
+}
+
+static inline void quantize_sub32_avx2(__m256 v0, __m256 v1, __m256 v2, __m256 v3, int sb, CpuQ8Vec& out) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i min_i8 = _mm256_set1_epi8(-127);
+
+    // Zero out non-finite lanes (Inf / NaN)
+    v0 = _mm256_andnot_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v0), exp_mask), exp_mask)), v0);
+    v1 = _mm256_andnot_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v1), exp_mask), exp_mask)), v1);
+    v2 = _mm256_andnot_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v2), exp_mask), exp_mask)), v2);
+    v3 = _mm256_andnot_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v3), exp_mask), exp_mask)), v3);
+
+    __m256 a0 = _mm256_andnot_ps(sign_mask, v0);
+    __m256 a1 = _mm256_andnot_ps(sign_mask, v1);
+    __m256 a2 = _mm256_andnot_ps(sign_mask, v2);
+    __m256 a3 = _mm256_andnot_ps(sign_mask, v3);
+
+    float amax = hmax256_ps(_mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3)));
+    float s0 = hsum256_ps(_mm256_add_ps(v0, v1));
+    float s1 = hsum256_ps(_mm256_add_ps(v2, v3));
+
+    float d = amax / 127.0f;
+    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    out.dx[sb] = d;
+    out.sum16[sb * 2] = s0;
+    out.sum16[sb * 2 + 1] = s1;
+
+    __m256 vinv = _mm256_set1_ps(inv_d);
+    constexpr int rnd = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+    __m256i q0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, vinv), rnd));
+    __m256i q1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, vinv), rnd));
+    __m256i q2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, vinv), rnd));
+    __m256i q3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, vinv), rnd));
+
+    __m256i p01 = _mm256_packs_epi32(q0, q1);
+    __m256i p23 = _mm256_packs_epi32(q2, q3);
+    __m256i packed = _mm256_packs_epi16(p01, p23);
+    packed = _mm256_permutevar8x32_epi32(packed, perm);
+    packed = _mm256_max_epi8(packed, min_i8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.qs.data() + sb * 32), packed);
+}
+
 static void quantize_f16_to_q8(const uint16_t* x_f16, int cols, CpuQ8Vec& out) {
     out.ensure(cols);
     int n_sub = cols >> 5;
     for (int sb = 0; sb < n_sub; ++sb) {
         const uint16_t* xp = x_f16 + sb * 32;
-        float vals[32];
-        float amax = 0.0f;
-        float s0 = 0.0f, s1 = 0.0f;
-        for (int k = 0; k < 4; ++k) {
-            __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + k * 8));
-            __m256 vf = _mm256_cvtph_ps(h8);
-            _mm256_storeu_ps(vals + k * 8, vf);
-            for (int j = 0; j < 8; ++j) {
-                float v = vals[k * 8 + j];
-                float a = fabsf(v);
-                if (a > amax) amax = a;
-                if (k < 2) s0 += v; else s1 += v;
-            }
-        }
-        float d = amax / 127.0f;
-        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        out.dx[sb] = d;
-        out.sum16[sb * 2] = s0;
-        out.sum16[sb * 2 + 1] = s1;
-        int8_t* qp = out.qs.data() + sb * 32;
-        for (int i = 0; i < 32; ++i) {
-            int q = (int)nearbyintf(vals[i] * inv_d);
-            if (q > 127) q = 127;
-            if (q < -127) q = -127;
-            qp[i] = (int8_t)q;
-        }
+        __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 0)));
+        __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 8)));
+        __m256 v2 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 16)));
+        __m256 v3 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 24)));
+        quantize_sub32_avx2(v0, v1, v2, v3, sb, out);
     }
 }
 
@@ -399,27 +430,11 @@ static void quantize_f32_to_q8(const float* x_f32, int cols, CpuQ8Vec& out) {
     int n_sub = cols >> 5;
     for (int sb = 0; sb < n_sub; ++sb) {
         const float* xp = x_f32 + sb * 32;
-        float amax = 0.0f;
-        float s0 = 0.0f, s1 = 0.0f;
-        for (int i = 0; i < 16; ++i) {
-            float v0 = xp[i], v1 = xp[16 + i];
-            float a0 = fabsf(v0), a1 = fabsf(v1);
-            if (a0 > amax) amax = a0;
-            if (a1 > amax) amax = a1;
-            s0 += v0; s1 += v1;
-        }
-        float d = amax / 127.0f;
-        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        out.dx[sb] = d;
-        out.sum16[sb * 2] = s0;
-        out.sum16[sb * 2 + 1] = s1;
-        int8_t* qp = out.qs.data() + sb * 32;
-        for (int i = 0; i < 32; ++i) {
-            int q = (int)nearbyintf(xp[i] * inv_d);
-            if (q > 127) q = 127;
-            if (q < -127) q = -127;
-            qp[i] = (int8_t)q;
-        }
+        __m256 v0 = _mm256_loadu_ps(xp + 0);
+        __m256 v1 = _mm256_loadu_ps(xp + 8);
+        __m256 v2 = _mm256_loadu_ps(xp + 16);
+        __m256 v3 = _mm256_loadu_ps(xp + 24);
+        quantize_sub32_avx2(v0, v1, v2, v3, sb, out);
     }
 }
 
@@ -634,10 +649,32 @@ static inline float dot_kquant_avx2(int ttype, const uint8_t* row_ptr, const flo
 
 static std::vector<float> g_x_f32;
 static std::vector<float> g_act_f32;
+static CpuQ8Vec g_x_q8;
+static CpuQ8Vec g_act_q8[8];
+
+static inline float fast_expf_clamped(float x) {
+    // Valid for x in [-80, 80]; max relative error < 3e-6 via range-reduced degree-5 Taylor.
+    const float t = x * 1.4426950408889634f;
+    const float r = _mm_cvtss_f32(_mm_round_ss(
+        _mm_setzero_ps(), _mm_set_ss(t), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const int n = (int)r;
+    const float u = (t - r) * 0.6931471805599453f;
+    const float p = 1.0f + u * (1.0f + u * (0.5f + u * (0.16666667f + u * (0.041666668f + u * 0.0083333338f))));
+    uint32_t bits = (uint32_t)(n + 127) << 23;
+    float pow2n;
+    memcpy(&pow2n, &bits, sizeof(pow2n));
+    return pow2n * p;
+}
+
+static inline float safe_silu(float g_val) {
+    if (g_val < -80.0f) return 0.0f;
+    if (g_val > 80.0f) return g_val;
+    return g_val / (1.0f + fast_expf_clamped(-g_val));
+}
 
 extern "C" {
 
-// Computes one weighted batch of missing MoE experts in-place on CPU RAM via AVX2+FMA+OpenMP!
+// Computes one weighted batch of missing MoE experts in-place on CPU RAM via AVX2+Q8+OpenMP!
 // Input x is FP16 [hidden_dim], output out_y is FP16 [hidden_dim] accumulated across n_exp CPU experts.
 __declspec(dllexport) void cpu_moe_batch_f16(
     const uint64_t* g_ptrs,
@@ -656,19 +693,26 @@ __declspec(dllexport) void cpu_moe_batch_f16(
 ) {
     if (n_exp <= 0 || n_exp > 8) return;
 
-    if ((int)g_x_f32.size() < hidden_dim) g_x_f32.resize(hidden_dim);
     if ((int)g_act_f32.size() < n_exp * inter_dim) g_act_f32.resize((size_t)n_exp * inter_dim);
-
-    float* x_ptr = g_x_f32.data();
     float* act_ptr = g_act_f32.data();
 
-    int i = 0;
-    for (; i + 8 <= hidden_dim; i += 8) {
-        __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_f16 + i));
-        _mm256_storeu_ps(x_ptr + i, _mm256_cvtph_ps(h8));
-    }
-    for (; i < hidden_dim; ++i) {
-        x_ptr[i] = fp16_to_f32(x_f16[i]);
+    const bool use_q8 = ((hidden_dim & 255) == 0) && ((inter_dim & 255) == 0);
+    if (use_q8) {
+        quantize_f16_to_q8(x_f16, hidden_dim, g_x_q8);
+        for (int e = 0; e < n_exp; ++e) {
+            g_act_q8[e].ensure(inter_dim);
+        }
+    } else {
+        if ((int)g_x_f32.size() < hidden_dim) g_x_f32.resize(hidden_dim);
+        float* x_ptr = g_x_f32.data();
+        int i = 0;
+        for (; i + 8 <= hidden_dim; i += 8) {
+            __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_f16 + i));
+            _mm256_storeu_ps(x_ptr + i, _mm256_cvtph_ps(h8));
+        }
+        for (; i < hidden_dim; ++i) {
+            x_ptr[i] = fp16_to_f32(x_f16[i]);
+        }
     }
 
     size_t g_rb = kquant_row_bytes(gate_type, hidden_dim);
@@ -677,31 +721,83 @@ __declspec(dllexport) void cpu_moe_batch_f16(
 
     int use_threads = (num_threads > 0) ? num_threads : std::min(12, omp_get_max_threads());
 
-    #pragma omp parallel num_threads(use_threads)
-    {
-        // Phase 1: Gate + Up + SiLU across all CPU experts in parallel
-        int total_gate_rows = n_exp * inter_dim;
-        #pragma omp for schedule(dynamic, 16)
-        for (int idx = 0; idx < total_gate_rows; ++idx) {
-            int e = idx / inter_dim;
-            int r = idx - e * inter_dim;
-            const uint8_t* gp = reinterpret_cast<const uint8_t*>((uintptr_t)g_ptrs[e]) + (size_t)r * g_rb;
-            const uint8_t* up = reinterpret_cast<const uint8_t*>((uintptr_t)u_ptrs[e]) + (size_t)r * u_rb;
-            float g_val = dot_kquant_avx2(gate_type, gp, x_ptr, hidden_dim);
-            float u_val = dot_kquant_avx2(up_type,   up, x_ptr, hidden_dim);
-            float silu_g = g_val / (1.0f + expf(-g_val));
-            act_ptr[(size_t)e * inter_dim + r] = silu_g * u_val;
-        }
-
-        // Phase 2: Weighted Down accumulation across hidden_dim rows
-        #pragma omp for schedule(dynamic, 32)
-        for (int r = 0; r < hidden_dim; ++r) {
-            float acc = 0.0f;
-            for (int e = 0; e < n_exp; ++e) {
-                const uint8_t* dp = reinterpret_cast<const uint8_t*>((uintptr_t)d_ptrs[e]) + (size_t)r * d_rb;
-                acc += router_w[e] * dot_kquant_avx2(down_type, dp, act_ptr + (size_t)e * inter_dim, inter_dim);
+    if (use_q8) {
+        #pragma omp parallel num_threads(use_threads)
+        {
+            int total_gate_rows = n_exp * inter_dim;
+            #pragma omp for schedule(static)
+            for (int idx = 0; idx < total_gate_rows; ++idx) {
+                if (idx + 1 < total_gate_rows) {
+                    int ne = (idx + 1) / inter_dim;
+                    int nr = (idx + 1) - ne * inter_dim;
+                    _mm_prefetch(reinterpret_cast<const char*>((uintptr_t)g_ptrs[ne]) + (size_t)nr * g_rb, _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>((uintptr_t)u_ptrs[ne]) + (size_t)nr * u_rb, _MM_HINT_T0);
+                }
+                int e = idx / inter_dim;
+                int r = idx - e * inter_dim;
+                const uint8_t* gp = reinterpret_cast<const uint8_t*>((uintptr_t)g_ptrs[e]) + (size_t)r * g_rb;
+                const uint8_t* up = reinterpret_cast<const uint8_t*>((uintptr_t)u_ptrs[e]) + (size_t)r * u_rb;
+                float g_val = dot_kquant_q8_avx2(gate_type, gp, g_x_q8, hidden_dim);
+                float u_val = dot_kquant_q8_avx2(up_type,   up, g_x_q8, hidden_dim);
+                act_ptr[(size_t)e * inter_dim + r] = safe_silu(g_val) * u_val;
             }
-            out_f16[r] = f32_to_fp16(acc);
+
+            #pragma omp for schedule(static)
+            for (int e = 0; e < n_exp; ++e) {
+                quantize_f32_to_q8(act_ptr + (size_t)e * inter_dim, inter_dim, g_act_q8[e]);
+            }
+
+            #pragma omp for schedule(static)
+            for (int r = 0; r < hidden_dim; ++r) {
+                if (r + 1 < hidden_dim) {
+                    for (int e = 0; e < n_exp; ++e) {
+                        _mm_prefetch(reinterpret_cast<const char*>((uintptr_t)d_ptrs[e]) + (size_t)(r + 1) * d_rb, _MM_HINT_T0);
+                    }
+                }
+                float acc = 0.0f;
+                for (int e = 0; e < n_exp; ++e) {
+                    const uint8_t* dp = reinterpret_cast<const uint8_t*>((uintptr_t)d_ptrs[e]) + (size_t)r * d_rb;
+                    acc += router_w[e] * dot_kquant_q8_avx2(down_type, dp, g_act_q8[e], inter_dim);
+                }
+                out_f16[r] = f32_to_fp16(acc);
+            }
+        }
+    } else {
+        float* x_ptr = g_x_f32.data();
+        #pragma omp parallel num_threads(use_threads)
+        {
+            int total_gate_rows = n_exp * inter_dim;
+            #pragma omp for schedule(static)
+            for (int idx = 0; idx < total_gate_rows; ++idx) {
+                if (idx + 1 < total_gate_rows) {
+                    int ne = (idx + 1) / inter_dim;
+                    int nr = (idx + 1) - ne * inter_dim;
+                    _mm_prefetch(reinterpret_cast<const char*>((uintptr_t)g_ptrs[ne]) + (size_t)nr * g_rb, _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>((uintptr_t)u_ptrs[ne]) + (size_t)nr * u_rb, _MM_HINT_T0);
+                }
+                int e = idx / inter_dim;
+                int r = idx - e * inter_dim;
+                const uint8_t* gp = reinterpret_cast<const uint8_t*>((uintptr_t)g_ptrs[e]) + (size_t)r * g_rb;
+                const uint8_t* up = reinterpret_cast<const uint8_t*>((uintptr_t)u_ptrs[e]) + (size_t)r * u_rb;
+                float g_val = dot_kquant_avx2(gate_type, gp, x_ptr, hidden_dim);
+                float u_val = dot_kquant_avx2(up_type,   up, x_ptr, hidden_dim);
+                act_ptr[(size_t)e * inter_dim + r] = safe_silu(g_val) * u_val;
+            }
+
+            #pragma omp for schedule(static)
+            for (int r = 0; r < hidden_dim; ++r) {
+                if (r + 1 < hidden_dim) {
+                    for (int e = 0; e < n_exp; ++e) {
+                        _mm_prefetch(reinterpret_cast<const char*>((uintptr_t)d_ptrs[e]) + (size_t)(r + 1) * d_rb, _MM_HINT_T0);
+                    }
+                }
+                float acc = 0.0f;
+                for (int e = 0; e < n_exp; ++e) {
+                    const uint8_t* dp = reinterpret_cast<const uint8_t*>((uintptr_t)d_ptrs[e]) + (size_t)r * d_rb;
+                    acc += router_w[e] * dot_kquant_avx2(down_type, dp, act_ptr + (size_t)e * inter_dim, inter_dim);
+                }
+                out_f16[r] = f32_to_fp16(acc);
+            }
         }
     }
 }
@@ -828,6 +924,23 @@ __declspec(dllexport) int cpu_parallel_pread_batch(
     (void)num_threads;
     if (n_reads <= 0 || path == nullptr) return 0;
     if (n_reads == 1) {
+        const uint32_t total_sz = sizes[0];
+        if (total_sz >= 1048576u) {
+            constexpr int kChunks = 3;
+            uint64_t sub_off[kChunks];
+            uint32_t sub_sz[kChunks];
+            uint64_t sub_dst[kChunks];
+            const uint32_t chunk_sz = (total_sz / kChunks) & ~4095u;
+            uint32_t pos = 0;
+            for (int c = 0; c < kChunks; ++c) {
+                uint32_t len = (c == kChunks - 1) ? (total_sz - pos) : chunk_sz;
+                sub_off[c] = offsets[0] + (uint64_t)pos;
+                sub_sz[c]  = len;
+                sub_dst[c] = dst_ptrs[0] + (uint64_t)pos;
+                pos += len;
+            }
+            return g_io_pool.run(path, kChunks, sub_off, sub_sz, sub_dst);
+        }
         std::atomic<int> ok1{1};
         IOPool::read_one(g_single_handle, g_single_path, path, offsets[0], sizes[0], dst_ptrs[0], ok1);
         return ok1.load() ? 0 : -1;

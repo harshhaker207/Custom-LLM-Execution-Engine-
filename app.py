@@ -9,6 +9,7 @@ import argparse
 import base64
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 import queue
@@ -27,6 +28,7 @@ import webbrowser
 import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -49,10 +51,49 @@ UI_PREFS_PATH = ROOT_DIR / "ui_prefs.json"
 MAX_CONTEXT_TOKENS = 3500
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MB default POST JSON cap
+MAX_STT_BODY_BYTES = 36 * 1024 * 1024  # 36 MB base64-wrapped audio cap
+MAX_UPLOAD_BODY_BYTES = 20 * 1024 * 1024  # 20 MB base64-wrapped attachment/PDF cap
 MAX_TTS_TEXT_CHARS = 4000
+BODYLESS_POST_ROUTES = frozenset({
+    "/api/stop",
+    "/api/clear",
+    "/api/models/cancel",
+    "/api/models/resume",
+    "/api/voice/cancel",
+    "/api/voice/unload",
+})
 ALLOWED_AUDIO_EXTS = {".wav", ".webm", ".ogg", ".mp3", ".m4a"}
 ALLOWED_VOICE_STT_MODELS = ("tiny.en", "base.en", "medium.en")
 ALLOWED_VOICE_TTS_BACKENDS = ("auto", "kokoro", "piper", "pyttsx3", "browser")
+
+STUDIO_LOG_PATH = ROOT_DIR / "studio.log"
+
+
+def _setup_studio_logger() -> logging.Logger:
+    logger = logging.getLogger("local_moe_studio")
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        try:
+            handler = RotatingFileHandler(
+                str(STUDIO_LOG_PATH),
+                maxBytes=2_000_000,
+                backupCount=2,
+                encoding="utf-8",
+            )
+            handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            logger.addHandler(handler)
+        except Exception:
+            pass
+    logger.propagate = False
+    return logger
+
+
+studio_logger = _setup_studio_logger()
+
+
+class _PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds the route's max_bytes cap."""
 
 ALLOWED_ATTACHMENT_EXTS = {
     ".png": "image/png",
@@ -198,6 +239,39 @@ def _friendly_runtime_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {msg}"
 
 
+def _collect_attachment_ids(chats: List[Dict[str, Any]]) -> set:
+    ids = set()
+    for c in chats:
+        for m in c.get("messages", []) or []:
+            for att in m.get("attachments", []) or []:
+                if not isinstance(att, dict):
+                    continue
+                att_id = str(att.get("attachment_id") or "").strip()
+                if not att_id:
+                    raw_url = str(att.get("url") or "").strip()
+                    if raw_url.startswith("/api/attachments/"):
+                        att_id = raw_url[len("/api/attachments/"):].strip()
+                if att_id:
+                    ids.add(att_id)
+    return ids
+
+
+def _cleanup_orphaned_attachments(removed_chats: List[Dict[str, Any]], remaining_chats: List[Dict[str, Any]]):
+    if not removed_chats or not ATTACHMENTS_DIR.exists():
+        return
+    removed_ids = _collect_attachment_ids(removed_chats)
+    if not removed_ids:
+        return
+    kept_ids = _collect_attachment_ids(remaining_chats)
+    for att_id in removed_ids - kept_ids:
+        target, code = _resolve_safe_child(ATTACHMENTS_DIR, att_id, allow_subdirs=False)
+        if target is not None and code == HTTPStatus.OK:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+
 class ChatHistoryStore:
     """Thread-safe persistent storage for recent conversations (`chat_history.json`)."""
 
@@ -207,25 +281,48 @@ class ChatHistoryStore:
         self.chats: List[Dict[str, Any]] = []
         self._load()
 
+    @staticmethod
+    def _parse_chats_json(raw: str) -> Optional[List[Dict[str, Any]]]:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and isinstance(data.get("chats"), list):
+            return data["chats"]
+        return None
+
     def _load(self):
         if not self.path.exists():
             return
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                self.chats = data
-            elif isinstance(data, dict) and isinstance(data.get("chats"), list):
-                self.chats = data["chats"]
-        except Exception:
-            self.chats = []
+            parsed = self._parse_chats_json(self.path.read_text(encoding="utf-8"))
+            if parsed is not None:
+                self.chats = parsed
+                return
+        except Exception as exc:
+            studio_logger.warning("Primary chat history failed to parse (%s); attempting .bak recovery.", exc)
+        bak_path = self.path.with_name(self.path.name + ".bak")
+        if bak_path.exists():
+            try:
+                parsed = self._parse_chats_json(bak_path.read_text(encoding="utf-8"))
+                if parsed is not None:
+                    self.chats = parsed
+                    studio_logger.info("Recovered %d chats from %s", len(self.chats), bak_path.name)
+                    return
+            except Exception as exc:
+                studio_logger.warning("Backup chat history failed to parse (%s); starting empty.", exc)
+        self.chats = []
 
     def _save(self):
         try:
             # Keep newest 50 chats bounded cleanly on disk with atomic write + .bak
-            payload = {"schema_version": 1, "chats": self.chats[:50]}
+            evicted = self.chats[50:]
+            self.chats = self.chats[:50]
+            payload = {"schema_version": 1, "chats": self.chats}
             _atomic_write_json(self.path, payload, keep_bak=True)
-        except Exception:
-            pass
+            if evicted:
+                _cleanup_orphaned_attachments(evicted, self.chats)
+        except Exception as exc:
+            studio_logger.exception("Failed to save chat history: %s", exc)
 
     @staticmethod
     def _make_title(text: str) -> str:
@@ -334,12 +431,30 @@ class ChatHistoryStore:
 
     def delete_chat(self, chat_id: str) -> bool:
         with self.lock:
-            before = len(self.chats)
+            removed_chats = [c for c in self.chats if c.get("id") == chat_id]
+            if not removed_chats:
+                return False
             self.chats = [c for c in self.chats if c.get("id") != chat_id]
-            removed = len(self.chats) < before
-            if removed:
-                self._save()
-            return removed
+            self._save()
+            _cleanup_orphaned_attachments(removed_chats, self.chats)
+            return True
+
+    def rewind_chat(self, chat_id: str, keep_messages: int) -> Optional[Dict[str, Any]]:
+        keep_n = max(0, int(keep_messages))
+        now_iso = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self.lock:
+            for c in self.chats:
+                if c.get("id") == chat_id:
+                    old_msgs = c.get("messages", []) or []
+                    kept_msgs = old_msgs[:keep_n]
+                    dropped_msgs = old_msgs[keep_n:]
+                    c["messages"] = kept_msgs
+                    c["updated_at"] = now_iso
+                    self._save()
+                    if dropped_msgs:
+                        _cleanup_orphaned_attachments([{"messages": dropped_msgs}], self.chats)
+                    return json.loads(json.dumps(c))
+        return None
 
     def rename_chat(self, chat_id: str, new_title: str) -> Optional[Dict[str, Any]]:
         clean = " ".join(str(new_title or "").strip().split())[:120].strip()
@@ -1054,6 +1169,25 @@ class EngineState:
                 self._voice_engine_error = f"{type(exc).__name__}: {exc}"
                 return None, self._voice_engine_error
 
+    def cancel_voice_tts(self) -> Dict[str, Any]:
+        eng = self._voice_engine
+        if eng is not None and hasattr(eng, "cancel_tts"):
+            try:
+                eng.cancel_tts()
+            except Exception as exc:
+                studio_logger.warning("cancel_tts failed: %s", exc)
+        return {"ok": True}
+
+    def unload_voice_whisper(self) -> Dict[str, Any]:
+        eng = self._voice_engine
+        unloaded = False
+        if eng is not None and hasattr(eng, "unload_whisper"):
+            try:
+                unloaded = bool(eng.unload_whisper())
+            except Exception as exc:
+                studio_logger.warning("unload_whisper failed: %s", exc)
+        return {"ok": True, "unloaded": unloaded}
+
     def get_voice_settings(self) -> Dict[str, Any]:
         return {
             "voice_stt_model": self.voice_stt_model,
@@ -1221,6 +1355,7 @@ class EngineState:
             if not ollama_name:
                 raise ValueError("Ollama model name is required.")
             with self.gen_lock:
+                prev_status = self.status
                 self.status = "loading"
                 self.error_msg = None
                 self._bump_status_version()
@@ -1231,6 +1366,15 @@ class EngineState:
                     match = next((m for m in models if m["filename"] == ollama_name), None)
                     if match is None:
                         raise FileNotFoundError(f"Ollama model '{ollama_name}' is not installed.")
+                except Exception as exc:
+                    self.status = prev_status
+                    self.error_msg = f"{type(exc).__name__}: {exc}"
+                    self._bump_status_version()
+                    self._bump_models_version()
+                    studio_logger.warning("Ollama preflight failed (keeping active model): %s", self.error_msg)
+                    print(f"[WebUI] Ollama preflight failed: {self.error_msg}")
+                    raise
+                try:
                     # Unload 3-Tier MoE CUDA model first so RTX 3050 has full VRAM for vision model
                     if self.model is not None:
                         try:
@@ -1275,6 +1419,8 @@ class EngineState:
             if not new_path.exists():
                 raise FileNotFoundError(err_msg)
             raise ValueError(err_msg)
+        if arch not in SUPPORTED_GGUF_ARCHS and not (self._llamacpp_exe or _find_llama_server_exe()):
+            raise RuntimeError("llama-server.exe not found in bin/llama_cpp/ or PATH.")
         with self.gen_lock:
             self.status = "loading"
             self.error_msg = None
@@ -2273,6 +2419,44 @@ class EngineState:
             "active_chat_id": self.active_chat_id,
         }
 
+    def rewind_chat(self, chat_id: str, keep_messages: int) -> Optional[Dict[str, Any]]:
+        chat = self.chat_history.rewind_chat(chat_id, keep_messages)
+        if chat is None:
+            return None
+        if self.active_chat_id == chat_id:
+            with self.gen_lock:
+                self.session_turns.clear()
+                self.ollama_messages.clear()
+                msgs = chat.get("messages", [])
+                pairs = []
+                cur_u = None
+                for m in msgs:
+                    if m.get("role") == "user":
+                        cur_u = m.get("text") or m.get("prompt") or ""
+                    elif m.get("role") == "assistant" and cur_u is not None:
+                        a_txt = m.get("text") or ""
+                        pairs.append((cur_u, a_txt))
+                        self.session_turns.append((cur_u, a_txt))
+                        self.ollama_messages.append({"role": "user", "content": cur_u})
+                        self.ollama_messages.append({"role": "assistant", "content": a_txt})
+                        cur_u = None
+                if len(self.ollama_messages) > 24:
+                    self.ollama_messages = self.ollama_messages[-24:]
+                recap_lines = []
+                for uq, ar in pairs[-4:]:
+                    u_s = " ".join(uq.split())[:220]
+                    a_s = " ".join(ar.split())[:300]
+                    if u_s:
+                        recap_lines.append(f"User: {u_s}")
+                    if a_s:
+                        recap_lines.append(f"Assistant: {a_s}")
+                self.loaded_chat_context = "\n".join(recap_lines)
+                if self.model is not None:
+                    self.kv_cache = Qwen3KVCache(self.model.cfg.num_layers)
+                self.is_first_turn = True
+            self._bump_status_version()
+        return chat
+
     def delete_chat(self, chat_id: str) -> Dict[str, Any]:
         removed = self.chat_history.delete_chat(chat_id)
         if removed:
@@ -2500,7 +2684,7 @@ class EngineState:
             return False, "Model file not found."
         if p.resolve().parent != DEFAULT_30B_DIR.resolve():
             return False, "Refusing to delete files outside models_gguf."
-        if p.resolve() == self.gguf_path.resolve() and self.model is not None:
+        if p.resolve() == self.gguf_path.resolve() and (self.model is not None or self.backend == "llamacpp"):
             return False, "Cannot delete the currently active model. Switch to another model first."
         try:
             sz_gb = round(p.stat().st_size / (1024 ** 3), 2)
@@ -2938,6 +3122,12 @@ class EngineState:
         if self._ollama_proc is not None and self._ollama_proc.poll() is None:
             try:
                 self._ollama_proc.terminate()
+                self._ollama_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    self._ollama_proc.kill()
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -3011,7 +3201,30 @@ def make_handler(state: EngineState):
             self.end_headers()
             self.wfile.write(data)
 
-        def _read_json_body(self) -> Optional[Dict[str, Any]]:
+        def _is_valid_origin(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            try:
+                host = (urlparse(origin).hostname or "").strip().lower()
+            except Exception:
+                return False
+            return host in ALLOWED_HOSTS
+
+        def _is_valid_post_content_type(self, path: str) -> bool:
+            ctype = (self.headers.get("Content-Type") or "").strip().lower()
+            if "application/json" in ctype:
+                return True
+            length_hdr = (self.headers.get("Content-Length") or "").strip()
+            try:
+                has_body = int(length_hdr) > 0 if length_hdr else False
+            except ValueError:
+                return False
+            if not has_body and path in BODYLESS_POST_ROUTES:
+                return True
+            return False
+
+        def _read_json_body(self, max_bytes: int = MAX_JSON_BODY_BYTES) -> Optional[Dict[str, Any]]:
             length_hdr = self.headers.get("Content-Length")
             if not length_hdr:
                 return {}
@@ -3019,7 +3232,11 @@ def make_handler(state: EngineState):
                 length = int(length_hdr)
             except ValueError:
                 return None
-            if length <= 0:
+            if length < 0:
+                return None
+            if length > max_bytes:
+                raise _PayloadTooLargeError(f"Request body exceeds {max_bytes // (1024 * 1024)} MB limit.")
+            if length == 0:
                 return {}
             raw = self.rfile.read(length)
             try:
@@ -3129,6 +3346,46 @@ def make_handler(state: EngineState):
                 })
                 return
 
+            if path == "/api/chats/export":
+                qs = parse_qs(urlparse(self.path).query)
+                chat_id = (qs.get("id") or [""])[0].strip()
+                fmt = (qs.get("format") or ["md"])[0].strip().lower()
+                if fmt not in ("md", "json"):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unsupported export format. Use 'md' or 'json'."})
+                    return
+                if not chat_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Chat id is required"})
+                    return
+                chat = state.chat_history.get_chat(chat_id)
+                if chat is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Chat not found"})
+                    return
+                safe_title = re.sub(r"[^A-Za-z0-9_-]+", "_", str(chat.get("title") or chat_id)).strip("_")[:60] or chat_id
+                if fmt == "json":
+                    data = json.dumps(chat, indent=2, ensure_ascii=False).encode("utf-8")
+                    ctype = "application/json; charset=utf-8"
+                else:
+                    lines = [f"# {chat.get('title', 'Chat Export')}", ""]
+                    for m in chat.get("messages", []) or []:
+                        role = "You" if m.get("role") == "user" else "Assistant"
+                        ts = m.get("ts") or ""
+                        header = f"## {role} ({ts})" if ts else f"## {role}"
+                        lines.append(header)
+                        lines.append("")
+                        lines.append(str(m.get("text") or ""))
+                        lines.append("")
+                    data = "\n".join(lines).encode("utf-8")
+                    ctype = "text/markdown; charset=utf-8"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_title}.{fmt}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers(include_csp=False)
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
             if path.startswith("/api/chats/"):
                 chat_id = path.split("/api/chats/", 1)[1].strip("/")
                 chat = state.chat_history.get_chat(chat_id)
@@ -3165,6 +3422,24 @@ def make_handler(state: EngineState):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header"})
                 return
             path = urlparse(self.path).path
+            if not self._is_valid_origin():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Origin header"})
+                return
+            if not self._is_valid_post_content_type(path):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Content-Type must be application/json"})
+                return
+            try:
+                self._dispatch_POST(path)
+            except _PayloadTooLargeError as exc:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                studio_logger.exception("Unhandled POST %s error: %s", path, exc)
+                try:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                except Exception:
+                    pass
+
+        def _dispatch_POST(self, path: str):
 
             if path == "/api/stop":
                 state.stop_event.set()
@@ -3172,7 +3447,7 @@ def make_handler(state: EngineState):
                 return
 
             if path == "/api/extract_pdf":
-                body = self._read_json_body()
+                body = self._read_json_body(max_bytes=MAX_UPLOAD_BODY_BYTES)
                 if body is None:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
                     return
@@ -3249,7 +3524,7 @@ def make_handler(state: EngineState):
                 return
 
             if path == "/api/stt":
-                body = self._read_json_body()
+                body = self._read_json_body(max_bytes=MAX_STT_BODY_BYTES)
                 if body is None:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
                     return
@@ -3413,12 +3688,22 @@ def make_handler(state: EngineState):
                 self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg})
                 return
 
+            if path == "/api/voice/cancel":
+                self._send_json(HTTPStatus.OK, state.cancel_voice_tts())
+                return
+
+            if path == "/api/voice/unload":
+                self._send_json(HTTPStatus.OK, state.unload_voice_whisper())
+                return
+
             if path == "/api/client_error":
                 body = self._read_json_body() or {}
-                print(
+                err_msg = (
                     f"[UI Error] {body.get('msg', 'Unknown')} "
                     f"(line={body.get('line')}, col={body.get('col')})"
                 )
+                print(err_msg)
+                studio_logger.error(err_msg)
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
 
@@ -3467,7 +3752,7 @@ def make_handler(state: EngineState):
                 return
 
             if path == "/api/attachments":
-                body = self._read_json_body()
+                body = self._read_json_body(max_bytes=MAX_UPLOAD_BODY_BYTES)
                 if body is None:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
                     return
@@ -3541,6 +3826,33 @@ def make_handler(state: EngineState):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Chat not found"})
                     return
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/chats/rewind":
+                body = self._read_json_body()
+                if body is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+                    return
+                if state.status == "generating":
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "Stop generation before rewinding a chat."})
+                    return
+                chat_id = str(body.get("id", "")).strip()
+                if not chat_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Chat id is required"})
+                    return
+                try:
+                    keep_messages = int(body.get("keep_messages"))
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "keep_messages must be an integer"})
+                    return
+                if keep_messages < 0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "keep_messages must be >= 0"})
+                    return
+                chat = state.rewind_chat(chat_id, keep_messages)
+                if chat is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Chat not found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "chat": chat, "active_chat_id": state.active_chat_id})
                 return
 
             if path == "/api/chats/delete":

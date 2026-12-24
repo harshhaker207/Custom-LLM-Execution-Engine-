@@ -117,7 +117,7 @@ class CPUExpertPlanner:
         profile_path: Path = Path("expert_profiles.json"),
         max_hot_cap: Optional[int] = None,
         max_warm_cap: Optional[int] = None,
-        vram_safety_headroom_gb: float = 0.65,
+        vram_safety_headroom_gb: float = 0.45,
         ram_safety_headroom_gb: float = 1.00,
     ):
         self.num_layers = num_layers

@@ -187,6 +187,21 @@ class LongTermMemory:
 
         return added
 
+    def remove_fact(self, text: str) -> bool:
+        """Removes facts whose text matches exactly (case-insensitive, stripped). Returns True if any removed."""
+        target = (text or "").strip().rstrip(".").lower()
+        if not target:
+            return False
+        before = len(self.facts)
+        self.facts = [
+            f for f in self.facts
+            if (f.get("text") or "").strip().rstrip(".").lower() != target
+        ]
+        removed = len(self.facts) < before
+        if removed:
+            self._save()
+        return removed
+
     def forget(self, target: str) -> int:
         """Removes memories matching keyword, or clears all if target == 'all'."""
         if target.strip().lower() == "all":

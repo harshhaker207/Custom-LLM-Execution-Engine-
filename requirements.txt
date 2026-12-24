@@ -1,16 +1,18 @@
-torch
-tokenizers
-numpy
-requests
-huggingface_hub
-safetensors
-pypdf
+# Core dependencies (pinned to currently installed environment)
+# For CUDA wheel on Windows: pip install torch==2.14.1+cu126 --index-url https://download.pytorch.org/whl/cu126
+torch==2.14.1+cu126
+tokenizers==0.22.2
+numpy==2.5.5
+requests==2.32.5
+huggingface_hub==2.4.0
+safetensors==0.8.0
+# pypdf  # optional; pure-Python PDF text extraction fallback is built in
 
 # Optional local voice mode (CPU-only)
-faster-whisper
-kokoro-onnx
-pyttsx3
-soundfile
-scipy
-# piper-tts
+faster-whisper==1.2.1
+kokoro-onnx==0.6.1
+pyttsx3==2.99
+soundfile==0.14.0
+scipy==1.18.1
+# piper-tts  # optional local neural TTS backend (install separately if desired)
 

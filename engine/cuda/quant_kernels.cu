@@ -20,13 +20,14 @@ struct Q8Shared {
 };
 
 static __device__ __forceinline__ uint32_t load_u32_unaligned(const uint8_t* p) {
-    if (((uintptr_t)p & 3) == 0) {
+    uintptr_t addr = (uintptr_t)p;
+    if ((addr & 3) == 0) {
         return *reinterpret_cast<const uint32_t*>(p);
     }
-    if (((uintptr_t)p & 1) == 0) {
-        uint16_t lo = *reinterpret_cast<const uint16_t*>(p);
-        uint16_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
-        return (uint32_t)lo | ((uint32_t)hi << 16);
+    if ((addr & 1) == 0) {
+        // addr % 4 == 2: two 4-byte-aligned uint32 loads + single-cycle SHF.R
+        const uint32_t* p4 = reinterpret_cast<const uint32_t*>(p - 2);
+        return __funnelshift_r(p4[0], p4[1], 16);
     }
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -1367,48 +1368,87 @@ __global__ void kv_append_gqa_decode_f16_kernel(
     int cur_len,
     float inv_sqrt_d
 ) {
-    int h = blockIdx.x;
+    // 1 warp per Q head (0 __syncthreads() in loop). Each lane handles 4 contiguous dims (uint2 = 4 halfs).
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int h = blockIdx.x * (blockDim.x >> 5) + warp_id;
     if (h >= num_q_heads) return;
-    int d = threadIdx.x;
+
     int n_kv_rep = num_q_heads / num_kv_heads;
     int kv_h = h / n_kv_rep;
+    int base_d = lane * 4;
 
-    float k_cur = __half2float(k_new[kv_h * 128 + d]);
-    float v_cur = __half2float(v_new[kv_h * 128 + d]);
+    uint2 kn_u2 = __ldg(reinterpret_cast<const uint2*>(k_new + kv_h * 128 + base_d));
+    uint2 vn_u2 = __ldg(reinterpret_cast<const uint2*>(v_new + kv_h * 128 + base_d));
     if (h == kv_h * n_kv_rep) {
-        size_t dst_off = (size_t)kv_h * cap * 128 + (size_t)cur_len * 128 + d;
-        K_buf[dst_off] = k_new[kv_h * 128 + d];
-        V_buf[dst_off] = v_new[kv_h * 128 + d];
+        size_t dst_off = (size_t)kv_h * cap * 128 + (size_t)cur_len * 128 + base_d;
+        *reinterpret_cast<uint2*>(K_buf + dst_off) = kn_u2;
+        *reinterpret_cast<uint2*>(V_buf + dst_off) = vn_u2;
     }
 
-    float q_scaled = __half2float(q[h * 128 + d]) * inv_sqrt_d;
-    const __half* K_head = K_buf + (size_t)kv_h * cap * 128;
-    const __half* V_head = V_buf + (size_t)kv_h * cap * 128;
+    float2 kn0 = __half22float2(*reinterpret_cast<const __half2*>(&kn_u2.x));
+    float2 kn1 = __half22float2(*reinterpret_cast<const __half2*>(&kn_u2.y));
+    float2 vn0 = __half22float2(*reinterpret_cast<const __half2*>(&vn_u2.x));
+    float2 vn1 = __half22float2(*reinterpret_cast<const __half2*>(&vn_u2.y));
 
-    __shared__ float s_warps[4];
+    uint2 q_u2 = __ldg(reinterpret_cast<const uint2*>(q + h * 128 + base_d));
+    float2 q0f = __half22float2(*reinterpret_cast<const __half2*>(&q_u2.x));
+    float2 q1f = __half22float2(*reinterpret_cast<const __half2*>(&q_u2.y));
+    float q0 = q0f.x * inv_sqrt_d;
+    float q1 = q0f.y * inv_sqrt_d;
+    float q2 = q1f.x * inv_sqrt_d;
+    float q3 = q1f.y * inv_sqrt_d;
+
+    const __half* K_head = K_buf + (size_t)kv_h * cap * 128 + base_d;
+    const __half* V_head = V_buf + (size_t)kv_h * cap * 128 + base_d;
+
     float m_i = -1e20f;
     float l_i = 0.0f;
-    float o_d = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
-    for (int t = 0; t <= cur_len; ++t) {
-        float kt = (t < cur_len) ? __half2float(K_head[(size_t)t * 128 + d]) : k_cur;
-        float vt = (t < cur_len) ? __half2float(V_head[(size_t)t * 128 + d]) : v_cur;
-        float p = q_scaled * kt;
-        float ws = warp_reduce_sum(p);
-        if ((d & 31) == 0) s_warps[d >> 5] = ws;
-        __syncthreads();
-        float score = s_warps[0] + s_warps[1] + s_warps[2] + s_warps[3];
-        __syncthreads();
+    for (int t = 0; t < cur_len; ++t) {
+        size_t off = (size_t)t * 128;
+        uint2 kv = __ldg(reinterpret_cast<const uint2*>(K_head + off));
+        uint2 vv = __ldg(reinterpret_cast<const uint2*>(V_head + off));
+        float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+        float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
+        float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vv.x));
+        float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vv.y));
+
+        float p = fmaf(q0, k0.x, fmaf(q1, k0.y, fmaf(q2, k1.x, q3 * k1.y)));
+        float score = __shfl_sync(0xFFFFFFFF, warp_reduce_sum(p), 0);
 
         float new_m = fmaxf(m_i, score);
         float alpha = __expf(m_i - new_m);
         float pw = __expf(score - new_m);
-        l_i = l_i * alpha + pw;
-        o_d = o_d * alpha + pw * vt;
+        l_i = fmaf(l_i, alpha, pw);
+        o0 = fmaf(o0, alpha, pw * v0.x);
+        o1 = fmaf(o1, alpha, pw * v0.y);
+        o2 = fmaf(o2, alpha, pw * v1.x);
+        o3 = fmaf(o3, alpha, pw * v1.y);
         m_i = new_m;
     }
 
-    out[h * 128 + d] = __float2half(o_d / l_i);
+    // Current token (t == cur_len) directly from registers, avoiding branch inside loop
+    {
+        float p = fmaf(q0, kn0.x, fmaf(q1, kn0.y, fmaf(q2, kn1.x, q3 * kn1.y)));
+        float score = __shfl_sync(0xFFFFFFFF, warp_reduce_sum(p), 0);
+
+        float new_m = fmaxf(m_i, score);
+        float alpha = __expf(m_i - new_m);
+        float pw = __expf(score - new_m);
+        l_i = fmaf(l_i, alpha, pw);
+        o0 = fmaf(o0, alpha, pw * vn0.x);
+        o1 = fmaf(o1, alpha, pw * vn0.y);
+        o2 = fmaf(o2, alpha, pw * vn1.x);
+        o3 = fmaf(o3, alpha, pw * vn1.y);
+    }
+
+    float inv_l = 1.0f / l_i;
+    uint2 out_u2;
+    *reinterpret_cast<__half2*>(&out_u2.x) = __floats2half2_rn(o0 * inv_l, o1 * inv_l);
+    *reinterpret_cast<__half2*>(&out_u2.y) = __floats2half2_rn(o2 * inv_l, o3 * inv_l);
+    *reinterpret_cast<uint2*>(out + h * 128 + base_d) = out_u2;
 }
 
 __global__ void router_logits_f16_kernel(
@@ -1418,16 +1458,7 @@ __global__ void router_logits_f16_kernel(
     int num_experts,
     int hidden_dim
 ) {
-    __shared__ float s_x[4096];
     int tid = threadIdx.x;
-    bool use_sx = (hidden_dim <= 4096);
-    if (use_sx) {
-        for (int i = tid; i < hidden_dim; i += 128) {
-            s_x[i] = __half2float(x[i]);
-        }
-        __syncthreads();
-    }
-
     int warp_id = tid >> 5;
     int lane = tid & 31;
     int e = blockIdx.x * 4 + warp_id;
@@ -1435,9 +1466,20 @@ __global__ void router_logits_f16_kernel(
 
     const __half* row = W_router + (size_t)e * hidden_dim;
     float acc = 0.0f;
-    for (int i = lane; i < hidden_dim; i += 32) {
-        float xv = use_sx ? s_x[i] : __half2float(x[i]);
-        acc += __half2float(row[i]) * xv;
+    if (((hidden_dim & 1) == 0) && ((((uintptr_t)x | (uintptr_t)row) & 3) == 0)) {
+        int n2 = hidden_dim >> 1;
+        const __half2* x2 = reinterpret_cast<const __half2*>(x);
+        const __half2* r2 = reinterpret_cast<const __half2*>(row);
+        for (int i = lane; i < n2; i += 32) {
+            float2 xf = __half22float2(__ldg(&x2[i]));
+            float2 wf = __half22float2(__ldg(&r2[i]));
+            acc = fmaf(wf.x, xf.x, acc);
+            acc = fmaf(wf.y, xf.y, acc);
+        }
+    } else {
+        for (int i = lane; i < hidden_dim; i += 32) {
+            acc = fmaf(__half2float(__ldg(&row[i])), __half2float(__ldg(&x[i])), acc);
+        }
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) out_logits[e] = acc;
@@ -1558,11 +1600,23 @@ __global__ void add_rms_norm_f16_kernel(
     int warp_id = tid >> 5;
     int lane = tid & 31;
 
+    float reg_v[16];
+    bool use_regs = (dim <= 2048);
     float ss = 0.0f;
-    for (int i = tid; i < dim; i += 128) {
-        float v = __half2float(a[i]) + __half2float(b[i]);
-        out_sum[i] = __float2half(v);
-        ss += v * v;
+    if (use_regs) {
+        int k = 0;
+        for (int i = tid; i < dim; i += 128) {
+            float v = __half2float(a[i]) + __half2float(b[i]);
+            reg_v[k++] = v;
+            out_sum[i] = __float2half(v);
+            ss = fmaf(v, v, ss);
+        }
+    } else {
+        for (int i = tid; i < dim; i += 128) {
+            float v = __half2float(a[i]) + __half2float(b[i]);
+            out_sum[i] = __float2half(v);
+            ss = fmaf(v, v, ss);
+        }
     }
     ss = warp_reduce_sum(ss);
 
@@ -1577,8 +1631,15 @@ __global__ void add_rms_norm_f16_kernel(
     __syncthreads();
 
     float inv = s_inv;
-    for (int i = tid; i < dim; i += 128) {
-        out_norm[i] = __float2half(__half2float(out_sum[i]) * inv * __half2float(w[i]));
+    if (use_regs) {
+        int k = 0;
+        for (int i = tid; i < dim; i += 128) {
+            out_norm[i] = __float2half(reg_v[k++] * inv * __half2float(w[i]));
+        }
+    } else {
+        for (int i = tid; i < dim; i += 128) {
+            out_norm[i] = __float2half(__half2float(out_sum[i]) * inv * __half2float(w[i]));
+        }
     }
 }
 
@@ -1633,7 +1694,9 @@ __declspec(dllexport) void launch_kv_append_gqa_decode_f16(
     void* K_buf, void* V_buf, void* out,
     int num_q_heads, int num_kv_heads, int cap, int cur_len, float inv_sqrt_d, void* stream
 ) {
-    kv_append_gqa_decode_f16_kernel<<<num_q_heads, 128, 0, (cudaStream_t)stream>>>(
+    int warps_per_blk = (num_q_heads <= 48) ? 1 : 4;
+    int blocks = (num_q_heads + warps_per_blk - 1) / warps_per_blk;
+    kv_append_gqa_decode_f16_kernel<<<blocks, warps_per_blk * 32, 0, (cudaStream_t)stream>>>(
         (const __half*)q, (const __half*)k_new, (const __half*)v_new,
         (__half*)K_buf, (__half*)V_buf, (__half*)out,
         num_q_heads, num_kv_heads, cap, cur_len, inv_sqrt_d
@@ -1705,12 +1768,16 @@ __declspec(dllexport) int launch_layer_attn_and_router_f16(const LayerAttnRouter
         a->num_q_heads, a->eps
     );
 
-    // 4. KV Append + Online-Softmax GQA Decode Attention
-    kv_append_gqa_decode_f16_kernel<<<a->num_q_heads, 128, 0, s>>>(
-        (const __half*)a->yq, (const __half*)a->yk, (const __half*)a->yv,
-        (__half*)a->K_buf, (__half*)a->V_buf, (__half*)a->attn_out,
-        a->num_q_heads, a->num_kv_heads, a->cap, a->cur_len, a->inv_sqrt_d
-    );
+    // 4. KV Append + Online-Softmax GQA Decode Attention (1 warp/head, 0 __syncthreads)
+    {
+        int warps_per_blk = (a->num_q_heads <= 48) ? 1 : 4;
+        int blocks = (a->num_q_heads + warps_per_blk - 1) / warps_per_blk;
+        kv_append_gqa_decode_f16_kernel<<<blocks, warps_per_blk * 32, 0, s>>>(
+            (const __half*)a->yq, (const __half*)a->yk, (const __half*)a->yv,
+            (__half*)a->K_buf, (__half*)a->V_buf, (__half*)a->attn_out,
+            a->num_q_heads, a->num_kv_heads, a->cap, a->cur_len, a->inv_sqrt_d
+        );
+    }
 
     // 5. O Projection
     switch (a->to) {
@@ -1728,9 +1795,24 @@ __declspec(dllexport) int launch_layer_attn_and_router_f16(const LayerAttnRouter
         (__half*)a->res_buf, (__half*)a->norm_buf, hdim, a->eps
     );
 
-    // 7. Overlap 4 KB CPU activation D2H copy with Router + Softmax + TopK + Readback + Sync
+    // 7. True CE/SM overlap: kick off 4 KB x_host D2H on a side stream right after norm_buf
+    // is produced so it does NOT serialize ahead of router_logits_f16_kernel on stream s.
+    static cudaStream_t d2h_stream = nullptr;
+    static cudaEvent_t norm_done_event = nullptr;
+    bool d2h_on_side = false;
     if (a->x_host != nullptr) {
-        cudaMemcpyAsync(a->x_host, a->norm_buf, (size_t)hdim * sizeof(__half), cudaMemcpyDeviceToHost, s);
+        if (d2h_stream == nullptr) {
+            cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking);
+        }
+        if (norm_done_event == nullptr) {
+            cudaEventCreateWithFlags(&norm_done_event, cudaEventDisableTiming);
+        }
+        if (d2h_stream != nullptr && norm_done_event != nullptr) {
+            cudaEventRecord(norm_done_event, s);
+            cudaStreamWaitEvent(d2h_stream, norm_done_event, 0);
+            cudaMemcpyAsync(a->x_host, a->norm_buf, (size_t)hdim * sizeof(__half), cudaMemcpyDeviceToHost, d2h_stream);
+            d2h_on_side = true;
+        }
     }
     router_logits_f16_kernel<<<(a->num_experts + 3) / 4, 128, 0, s>>>(
         (const __half*)a->norm_buf, (const __half*)a->W_router, (float*)a->router_logits, a->num_experts, hdim
@@ -1738,9 +1820,15 @@ __declspec(dllexport) int launch_layer_attn_and_router_f16(const LayerAttnRouter
     softmax_topk_norm_kernel<<<1, 128, 0, s>>>(
         (const float*)a->router_logits, (int32_t*)a->out_idx_gpu, (float*)a->out_w_gpu, a->num_experts, a->top_k
     );
+    if (a->x_host != nullptr && !d2h_on_side) {
+        cudaMemcpyAsync(a->x_host, a->norm_buf, (size_t)hdim * sizeof(__half), cudaMemcpyDeviceToHost, s);
+    }
     cudaMemcpyAsync(a->out_idx_host, a->out_idx_gpu, (size_t)a->top_k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(a->out_w_host, a->out_w_gpu, (size_t)a->top_k * sizeof(float), cudaMemcpyDeviceToHost, s);
     cudaStreamSynchronize(s);
+    if (d2h_on_side) {
+        cudaStreamSynchronize(d2h_stream);
+    }
     return 0;
 }
 

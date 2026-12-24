@@ -25,10 +25,38 @@ const BINARY_EXTS = new Set([
   "mp3", "mp4", "wav", "avi", "mov", "ttf", "woff", "woff2", "pyc",
 ]);
 const MAX_ATTACH_CHARS = 20000;
+const MAX_CONTEXT_TOKENS = 3500;
+const TRIM_TARGET_TOKENS = 3400;
+
+const CODE_EXT_MAP = {
+  python: "py", py: "py",
+  javascript: "js", js: "js", mjs: "mjs", cjs: "cjs",
+  typescript: "ts", ts: "ts", tsx: "tsx", jsx: "jsx",
+  cpp: "cpp", "c++": "cpp", cc: "cpp", cxx: "cpp",
+  c: "c", h: "h", hpp: "hpp",
+  csharp: "cs", cs: "cs",
+  rust: "rs", rs: "rs",
+  go: "go", golang: "go",
+  java: "java", kotlin: "kt", swift: "swift",
+  html: "html", css: "css", scss: "scss",
+  json: "json", yaml: "yaml", yml: "yaml", toml: "toml", xml: "xml",
+  sql: "sql",
+  bash: "sh", sh: "sh", shell: "sh", zsh: "sh",
+  powershell: "ps1", ps1: "ps1",
+  markdown: "md", md: "md",
+  text: "txt", txt: "txt",
+};
 
 const draftsByChat = new Map();
 let pendingAttachments = [];
 let chatLoadAbort = null;
+let lastSentPrompt = "";
+let dictateRecorder = null;
+let dictateStream = null;
+let dictateChunks = [];
+let activeReadAloudAudio = null;
+let activeReadAloudUrl = null;
+let activeReadAloudBtn = null;
 let callbacks = {
   fetchStatus: () => {},
   fetchMemory: () => {},
@@ -38,6 +66,329 @@ let callbacks = {
   onVoiceDone: null,
   onVoiceError: null,
 };
+
+export function getLastSentPrompt() {
+  return lastSentPrompt;
+}
+
+function approxTokens(text) {
+  return Math.ceil(String(text || "").length / 4);
+}
+
+function getSmartCodeExt(lang) {
+  const key = String(lang || "text").trim().toLowerCase();
+  return CODE_EXT_MAP[key] || (key.replace(/[^a-z0-9]/g, "").slice(0, 8) || "txt");
+}
+
+function stopActiveReadAloud() {
+  if (activeReadAloudAudio) {
+    try {
+      activeReadAloudAudio.pause();
+      activeReadAloudAudio.src = "";
+    } catch {
+      // ignore
+    }
+    activeReadAloudAudio = null;
+  }
+  if (activeReadAloudUrl) {
+    try { URL.revokeObjectURL(activeReadAloudUrl); } catch { /* ignore */ }
+    activeReadAloudUrl = null;
+  }
+  if (typeof window !== "undefined" && window.speechSynthesis) {
+    try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+  }
+  if (activeReadAloudBtn) {
+    activeReadAloudBtn.textContent = "Read Aloud";
+    activeReadAloudBtn.classList.remove("active");
+    activeReadAloudBtn = null;
+  }
+}
+
+function fallbackWebSpeech(text, btn) {
+  if (typeof window === "undefined" || !window.speechSynthesis) {
+    toast("Speech playback is not available in this browser.", { type: "warn" });
+    return false;
+  }
+  try {
+    const clean = String(text || "").replace(/```[\s\S]*?```/g, " code block ").replace(/[*_`#>~]+/g, "").trim();
+    if (!clean) return false;
+    const utter = new SpeechSynthesisUtterance(clean);
+    const speed = Number($("voiceTtsSpeed")?.value || 1.0);
+    utter.rate = Math.max(0.5, Math.min(2.0, speed));
+    utter.onend = () => {
+      if (activeReadAloudBtn === btn) stopActiveReadAloud();
+    };
+    utter.onerror = () => {
+      if (activeReadAloudBtn === btn) stopActiveReadAloud();
+    };
+    activeReadAloudBtn = btn;
+    btn.textContent = "Stop";
+    btn.classList.add("active");
+    window.speechSynthesis.speak(utter);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function toggleReadAloud(text, btn) {
+  if (activeReadAloudBtn === btn) {
+    stopActiveReadAloud();
+    return;
+  }
+  stopActiveReadAloud();
+  const cleanText = String(text || "").trim();
+  if (!cleanText) return;
+  const backend = $("voiceTtsBackend")?.value || "auto";
+  if (backend === "browser") {
+    fallbackWebSpeech(cleanText, btn);
+    return;
+  }
+  btn.textContent = "Loading…";
+  btn.classList.add("active");
+  activeReadAloudBtn = btn;
+  try {
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: cleanText,
+        backend,
+        voice: $("voiceTtsVoice")?.value || "",
+        speed: Number($("voiceTtsSpeed")?.value || 1.0),
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (activeReadAloudBtn !== btn) return; // cancelled while loading
+    const blob = await res.blob();
+    if (activeReadAloudBtn !== btn) return;
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    activeReadAloudUrl = url;
+    activeReadAloudAudio = audio;
+    btn.textContent = "Stop";
+    audio.onended = () => {
+      if (activeReadAloudBtn === btn) stopActiveReadAloud();
+    };
+    audio.onerror = () => {
+      if (activeReadAloudBtn === btn) stopActiveReadAloud();
+    };
+    await audio.play();
+  } catch {
+    if (activeReadAloudBtn !== btn) return;
+    stopActiveReadAloud();
+    fallbackWebSpeech(cleanText, btn);
+  }
+}
+
+export function closeExportMenu() {
+  const menu = $("exportChatMenu");
+  const btn = $("exportChatBtn");
+  if (menu) menu.classList.remove("open");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function updateContextBudgetBar() {
+  const bar = $("contextBudgetBar");
+  const txt = $("contextBudgetText");
+  if (!bar || !txt) return;
+  const promptInput = $("promptInput");
+  const promptToks = approxTokens(promptInput ? promptInput.value : "");
+  const attachToks = pendingAttachments.reduce((acc, a) => {
+    if (a.kind === "image") return acc;
+    return acc + approxTokens(a.text || "");
+  }, 0);
+  const totalToks = promptToks + attachToks;
+  if (totalToks > MAX_CONTEXT_TOKENS) {
+    txt.textContent = `Context budget: ~${totalToks.toLocaleString()} / ${MAX_CONTEXT_TOKENS.toLocaleString()} tok (exceeds limit)`;
+    bar.classList.add("show");
+  } else {
+    bar.classList.remove("show");
+  }
+}
+
+function trimDraftToFit() {
+  const promptInput = $("promptInput");
+  const maxChars = TRIM_TARGET_TOKENS * 4;
+  let promptText = promptInput ? promptInput.value : "";
+  const textAtts = pendingAttachments.filter((a) => a.kind !== "image");
+  let attachChars = textAtts.reduce((acc, a) => acc + (a.text || "").length, 0);
+  let excess = promptText.length + attachChars - maxChars;
+  if (excess <= 0) {
+    updateContextBudgetBar();
+    return;
+  }
+  // Trim largest text attachments first
+  const sorted = textAtts.slice().sort((a, b) => (b.text || "").length - (a.text || "").length);
+  for (const att of sorted) {
+    if (excess <= 0) break;
+    const len = (att.text || "").length;
+    const cut = Math.min(len, excess);
+    att.text = (att.text || "").slice(0, len - cut);
+    att.truncated = true;
+    excess -= cut;
+  }
+  if (excess > 0 && promptInput) {
+    promptInput.value = promptText.slice(0, Math.max(0, promptText.length - excess));
+    autoResizeComposer();
+  }
+  renderAttachStrip();
+  toast("Trimmed prompt/attachments to fit within ~3,500 tokens.");
+}
+
+function renderMemorySavedChip(memChip, facts) {
+  const list = Array.isArray(facts) ? facts.filter(Boolean) : [];
+  if (!memChip || list.length === 0) return;
+  memChip.style.display = "inline-flex";
+  memChip.innerHTML = "";
+  const label = document.createElement("span");
+  label.textContent = `Saved to memory: ${list.join("; ")}`;
+  memChip.appendChild(label);
+  const undoBtn = document.createElement("button");
+  undoBtn.type = "button";
+  undoBtn.className = "mem-undo-btn";
+  undoBtn.textContent = "Undo";
+  undoBtn.title = "Remove this saved memory";
+  undoBtn.addEventListener("click", async () => {
+    undoBtn.disabled = true;
+    undoBtn.textContent = "Removing…";
+    let okCount = 0;
+    for (const fact of list) {
+      try {
+        const res = await fetch("/api/memory/forget", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target: fact }),
+        });
+        if (res.ok) okCount++;
+      } catch {
+        // continue
+      }
+    }
+    if (okCount > 0) {
+      label.textContent = "Removed from memory";
+      undoBtn.remove();
+      toast("Memory undone.");
+      callbacks.fetchMemory();
+      callbacks.fetchStatus();
+    } else {
+      undoBtn.disabled = false;
+      undoBtn.textContent = "Undo";
+      toast("Could not undo saved memory.", { type: "error" });
+    }
+  });
+  memChip.appendChild(undoBtn);
+}
+
+async function rewindChatAndRemoveDOM(rowEl, keepMessages) {
+  if (state.activeChatId && typeof keepMessages === "number" && keepMessages >= 0) {
+    try {
+      const res = await fetch("/api/chats/rewind", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: state.activeChatId, keep_messages: keepMessages }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Could not rewind chat.", { type: "error" });
+        return false;
+      }
+    } catch {
+      toast("Could not rewind chat.", { type: "error" });
+      return false;
+    }
+  }
+  if (rowEl && rowEl.parentNode) {
+    let cur = rowEl;
+    while (cur) {
+      const next = cur.nextSibling;
+      cur.remove();
+      cur = next;
+    }
+  }
+  callbacks.fetchChats();
+  callbacks.fetchStatus();
+  return true;
+}
+
+function populateTurnActions(turn, opts = {}) {
+  const {
+    text = "",
+    stopped = false,
+    userText = "",
+    attached = [],
+    prompt = "",
+    userMsgIndex = null,
+    userRowEl = null,
+  } = opts;
+  const slot = turn.actionsSlot;
+  if (!slot) return;
+  slot.innerHTML = "";
+
+  if (stopped) {
+    const contBtn = document.createElement("button");
+    contBtn.type = "button";
+    contBtn.className = "action-pill-btn primary";
+    contBtn.textContent = "Continue";
+    contBtn.addEventListener("click", () => {
+      if (state.isGenerating || state.engineStatus !== "ready") return;
+      sendPrompt({
+        userText: "Continue from where you stopped.",
+        attached: [],
+        prompt: "Please continue directly from where you stopped.",
+      });
+    });
+    slot.appendChild(contBtn);
+  }
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "turn-act-btn";
+  copyBtn.textContent = "Copy";
+  copyBtn.title = "Copy response";
+  copyBtn.addEventListener("click", async () => {
+    const ok = await copyTextWithFallback(text || "");
+    copyBtn.textContent = ok ? "Copied!" : "Failed";
+    setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+  });
+  slot.appendChild(copyBtn);
+
+  const readBtn = document.createElement("button");
+  readBtn.type = "button";
+  readBtn.className = "turn-act-btn";
+  readBtn.textContent = "Read Aloud";
+  readBtn.title = "Speak response aloud";
+  readBtn.addEventListener("click", () => {
+    toggleReadAloud(text || "", readBtn);
+  });
+  slot.appendChild(readBtn);
+
+  if (userText || (attached && attached.length > 0)) {
+    const regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "turn-act-btn";
+    regenBtn.textContent = "Regenerate";
+    regenBtn.title = "Rewind and regenerate this reply";
+    regenBtn.addEventListener("click", async () => {
+      if (state.isGenerating || state.engineStatus !== "ready") return;
+      stopActiveReadAloud();
+      const targetRow = userRowEl || turn.wrap.previousElementSibling;
+      const keepIdx = typeof userMsgIndex === "number"
+        ? userMsgIndex
+        : (targetRow?.hasAttribute("data-msg-index") ? Number(targetRow.getAttribute("data-msg-index")) : null);
+      if (keepIdx !== null && !Number.isNaN(keepIdx)) {
+        const ok = await rewindChatAndRemoveDOM(targetRow, keepIdx);
+        if (!ok) return;
+      }
+      sendPrompt({
+        userText,
+        attached: attached.slice(),
+        prompt: prompt || userText,
+      });
+    });
+    slot.appendChild(regenBtn);
+  }
+}
 
 export function configureChatCallbacks(cbs) {
   callbacks = { ...callbacks, ...cbs };
@@ -200,6 +551,7 @@ export function renderAttachStrip() {
   if (pendingAttachments.length === 0) {
     attachStrip.innerHTML = "";
     attachStrip.classList.remove("has-items");
+    updateContextBudgetBar();
     return;
   }
   attachStrip.classList.add("has-items");
@@ -223,14 +575,18 @@ export function renderAttachStrip() {
       `;
     }
     const badge = getAttachBadge(att);
+    const tokCount = approxTokens(att.text || "");
+    const tokBadge = tokCount > 0 ? `<span class="att-tok-badge">~${tokCount.toLocaleString()} tok</span>` : "";
     return `
       <span class="attach-chip" title="${escapeHtml(att.path || att.name)}">
         <span class="attach-type-badge ${badge.cls}">${escapeHtml(badge.label)}</span>
         <span class="attach-chip-name">${escapeHtml(att.name)}</span>
+        ${tokBadge}
         <button class="attach-chip-remove" type="button" data-remove-att="${idx}" title="Remove">&times;</button>
       </span>
     `;
   }).join("");
+  updateContextBudgetBar();
 }
 
 function readFileAsDataUrl(file) {
@@ -451,14 +807,17 @@ function appendNoticeElement(text, beforeEl = null) {
   else chatContainer.appendChild(el);
 }
 
-export function appendUserBubble(text, attachments = []) {
+export function appendUserBubble(text, attachments = [], opts = {}) {
   const chatContainer = $("chatContainer");
   const welcomeView = $("welcomeView");
-  if (!chatContainer || !welcomeView) return;
+  if (!chatContainer || !welcomeView) return null;
   welcomeView.style.display = "none";
 
   const row = document.createElement("div");
   row.className = "msg-user";
+  if (typeof opts.msgIndex === "number") {
+    row.setAttribute("data-msg-index", String(opts.msgIndex));
+  }
   if (attachments.length > 0) {
     const attRow = document.createElement("div");
     attRow.className = "msg-user-attachments";
@@ -487,20 +846,31 @@ export function appendUserBubble(text, attachments = []) {
     editBtn.type = "button";
     editBtn.className = "msg-action-link";
     editBtn.textContent = "Edit & resend";
-    editBtn.addEventListener("click", () => {
+    editBtn.addEventListener("click", async () => {
+      if (state.isGenerating) {
+        toast("Stop generation before editing a prompt.", { type: "warn" });
+        return;
+      }
       const promptInput = $("promptInput");
       if (!promptInput) return;
+      const keepIdx = row.hasAttribute("data-msg-index") ? Number(row.getAttribute("data-msg-index")) : null;
+      if (state.activeChatId && keepIdx !== null && !Number.isNaN(keepIdx)) {
+        const ok = await rewindChatAndRemoveDOM(row, keepIdx);
+        if (!ok) return;
+      }
       promptInput.value = text;
       autoResizeComposer();
+      updateContextBudgetBar();
       promptInput.focus();
       const composerStatus = $("composerStatus");
-      if (composerStatus) composerStatus.textContent = "Prompt loaded for editing — press Enter to resend.";
+      if (composerStatus) composerStatus.textContent = "Rewound for editing — press Enter to resend.";
     });
     actions.appendChild(editBtn);
     row.appendChild(actions);
   }
   chatContainer.appendChild(row);
   scrollToBottom();
+  return row;
 }
 
 export function createAssistantTurn() {
@@ -599,11 +969,17 @@ export async function loadChatById(id) {
   clearConversationDOM();
   if (welcomeView) welcomeView.style.display = "none";
 
-  for (const msg of (chat.messages || [])) {
+  const messages = chat.messages || [];
+  let lastUserMeta = { text: "", attachments: [], index: null, rowEl: null };
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
     if (msg.role === "user") {
-      appendUserBubble(msg.text || "", msg.attachments || []);
+      const rowEl = appendUserBubble(msg.text || "", msg.attachments || [], { msgIndex: i });
+      lastUserMeta = { text: msg.text || "", attachments: msg.attachments || [], index: i, rowEl };
+      if (msg.text) lastSentPrompt = msg.text;
     } else if (msg.role === "assistant") {
       const turn = createAssistantTurn();
+      turn.wrap.setAttribute("data-msg-index", String(i));
       if (turn.waitWrap && turn.waitWrap.parentNode) turn.waitWrap.remove();
       if (msg.plan && state.uiPrefs.showPlanner) {
         turn.banner.style.display = "inline-flex";
@@ -612,10 +988,19 @@ export async function loadChatById(id) {
           `Staged ${msg.plan.staged_hot || 0} Hot + ${msg.plan.staged_warm || 0} Warm (${msg.plan.plan_ms || 0} ms)`;
       }
       if (msg.memory_saved && msg.memory_saved.length > 0) {
-        turn.memChip.style.display = "inline-flex";
-        turn.memChip.textContent = `Saved to memory: ${msg.memory_saved.join("; ")}`;
+        renderMemorySavedChip(turn.memChip, msg.memory_saved);
       }
-      turn.md.innerHTML = renderMarkdown(msg.text || (msg.stopped ? "_(Generation stopped)_" : "_(Empty response)_"));
+      const replyText = msg.text || (msg.stopped ? "_(Generation stopped)_" : "_(Empty response)_");
+      turn.md.innerHTML = renderMarkdown(replyText);
+      populateTurnActions(turn, {
+        text: msg.text || "",
+        stopped: !!msg.stopped,
+        userText: lastUserMeta.text,
+        attached: lastUserMeta.attachments,
+        prompt: lastUserMeta.text,
+        userMsgIndex: lastUserMeta.index,
+        userRowEl: lastUserMeta.rowEl,
+      });
       if (msg.telemetry && state.uiPrefs.showTelemetry) {
         renderTelemetryBox(turn.telemetrySlot, msg.telemetry, msg.plan || null, !!msg.stopped);
       }
@@ -689,8 +1074,13 @@ export async function sendPrompt(overrideReq = null) {
   resetPhaseAnnouncement();
   announcePhase("Preparing experts");
 
-  appendUserBubble(userText, attached);
+  if (userText && !overrideReq?.fromVoice) {
+    lastSentPrompt = userText;
+  }
+  const existingMsgCount = document.querySelectorAll("#chatContainer [data-msg-index]").length;
+  const userRowEl = appendUserBubble(userText, attached, { msgIndex: existingMsgCount });
   const turn = createAssistantTurn();
+  turn.wrap.setAttribute("data-msg-index", String(existingMsgCount + 1));
   let rawReply = "";
   let planInfo = null;
   let renderPending = false;
@@ -802,8 +1192,7 @@ export async function sendPrompt(overrideReq = null) {
               `Staged ${evt.staged_hot} Hot + ${evt.staged_warm} Warm (${evt.plan_ms} ms)`;
           }
         } else if (evt.type === "memory_saved") {
-          turn.memChip.style.display = "inline-flex";
-          turn.memChip.textContent = `Saved to memory: ${evt.facts.join("; ")}`;
+          renderMemorySavedChip(turn.memChip, evt.facts);
           callbacks.fetchMemory();
         } else if (evt.type === "phase") {
           if (evt.phase === "preparing_experts") {
@@ -844,23 +1233,18 @@ export async function sendPrompt(overrideReq = null) {
           }
           if (evt.stopped) {
             announcePhase("Generation stopped");
-            const contBtn = document.createElement("button");
-            contBtn.type = "button";
-            contBtn.className = "action-pill-btn primary";
-            contBtn.textContent = "Continue";
-            contBtn.addEventListener("click", () => {
-              if (state.isGenerating || state.engineStatus !== "ready") return;
-              sendPrompt({
-                userText: "Continue from where you stopped.",
-                attached: [],
-                prompt: "Please continue directly from where you stopped.",
-              });
-            });
-            turn.actionsSlot.innerHTML = "";
-            turn.actionsSlot.appendChild(contBtn);
           } else {
             announcePhase("Response complete");
           }
+          populateTurnActions(turn, {
+            text: rawReply,
+            stopped: !!evt.stopped,
+            userText,
+            attached,
+            prompt,
+            userMsgIndex: existingMsgCount,
+            userRowEl,
+          });
           callbacks.fetchChats();
           scrollToBottom(false);
           if (typeof callbacks.onVoiceDone === "function") callbacks.onVoiceDone(rawReply, !!evt.stopped);
@@ -1080,7 +1464,10 @@ export function initChatBindings() {
     renderAttachStrip();
   });
 
-  promptInput.addEventListener("input", autoResizeComposer);
+  promptInput.addEventListener("input", () => {
+    autoResizeComposer();
+    updateContextBudgetBar();
+  });
   promptInput.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
@@ -1090,8 +1477,181 @@ export function initChatBindings() {
   });
   sendBtn.addEventListener("click", () => sendPrompt());
 
-  // Event delegation for Copy buttons in code blocks + starter prompt cards
+  // Trim context budget button
+  const trimContextBtn = $("trimContextBtn");
+  if (trimContextBtn) {
+    trimContextBtn.addEventListener("click", trimDraftToFit);
+  }
+
+  // Inline mic dictation button (#dictateBtn) -> POST /api/stt without Call overlay
+  const dictateBtn = $("dictateBtn");
+  if (dictateBtn) {
+    const stopDictation = () => {
+      if (dictateRecorder && dictateRecorder.state !== "inactive") {
+        try { dictateRecorder.stop(); } catch { /* ignore */ }
+      }
+      if (dictateStream) {
+        dictateStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } });
+        dictateStream = null;
+      }
+      dictateBtn.classList.remove("recording");
+      dictateBtn.setAttribute("aria-pressed", "false");
+    };
+
+    dictateBtn.addEventListener("click", async () => {
+      if (dictateRecorder && dictateRecorder.state === "recording") {
+        stopDictation();
+        if (composerStatus) composerStatus.textContent = "Transcribing audio…";
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        toast("Microphone access is not available in this browser.", { type: "warn" });
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        dictateStream = stream;
+        dictateChunks = [];
+        const mime = (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/webm;codecs=opus"))
+          ? "audio/webm;codecs=opus"
+          : (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/webm"))
+            ? "audio/webm"
+            : (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/ogg"))
+              ? "audio/ogg"
+              : "";
+        const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        dictateRecorder = rec;
+        rec.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) dictateChunks.push(ev.data);
+        };
+        rec.onstop = async () => {
+          const blob = new Blob(dictateChunks, { type: mime || "audio/webm" });
+          dictateChunks = [];
+          dictateRecorder = null;
+          if (dictateStream) {
+            dictateStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } });
+            dictateStream = null;
+          }
+          dictateBtn.classList.remove("recording");
+          dictateBtn.setAttribute("aria-pressed", "false");
+          if (blob.size < 100) {
+            if (composerStatus) composerStatus.textContent = "No audio recorded.";
+            return;
+          }
+          try {
+            const buf = await blob.arrayBuffer();
+            const ext = (mime && mime.includes("ogg")) ? ".ogg" : ".webm";
+            const model = $("voiceSttModel")?.value || "base.en";
+            const res = await fetch("/api/stt", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                audio_b64: arrayBufferToBase64(buf),
+                ext,
+                model,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              toast(data.error || `STT failed (HTTP ${res.status})`, { type: "error" });
+              if (composerStatus) composerStatus.textContent = data.error || "Dictation failed.";
+              return;
+            }
+            const transcript = String(data.text || "").trim();
+            if (transcript) {
+              const cur = promptInput.value;
+              promptInput.value = cur ? `${cur.trimEnd()} ${transcript}` : transcript;
+              autoResizeComposer();
+              updateContextBudgetBar();
+              promptInput.focus();
+              if (composerStatus) composerStatus.textContent = "Dictation added to prompt.";
+            } else if (composerStatus) {
+              composerStatus.textContent = "No speech detected.";
+            }
+          } catch (err) {
+            toast(`Dictation error: ${err}`, { type: "error" });
+          }
+        };
+        rec.start();
+        dictateBtn.classList.add("recording");
+        dictateBtn.setAttribute("aria-pressed", "true");
+        if (composerStatus) composerStatus.textContent = "Listening… click mic again to transcribe.";
+      } catch (err) {
+        stopDictation();
+        toast(`Could not start microphone: ${err}`, { type: "error" });
+      }
+    });
+  }
+
+  // Export chat menu (#exportChatBtn, #exportChatMdBtn, #exportChatJsonBtn)
+  const exportChatWrap = $("exportChatWrap");
+  const exportChatBtn = $("exportChatBtn");
+  const exportChatMenu = $("exportChatMenu");
+  const exportChatMdBtn = $("exportChatMdBtn");
+  const exportChatJsonBtn = $("exportChatJsonBtn");
+  async function runChatExport(fmt) {
+    closeExportMenu();
+    if (!state.activeChatId) {
+      toast("No active chat to export.", { type: "warn" });
+      return;
+    }
+    const url = `/api/chats/export?id=${encodeURIComponent(state.activeChatId)}&format=${encodeURIComponent(fmt)}`;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || `Export failed (HTTP ${res.status})`, { type: "error" });
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = `chat-${state.activeChatId}.${fmt}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+      toast(`Exported chat as .${fmt}`);
+    } catch (err) {
+      toast(`Export failed: ${err}`, { type: "error" });
+    }
+  }
+  if (exportChatBtn && exportChatMenu) {
+    exportChatBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const isOpen = exportChatMenu.classList.toggle("open");
+      exportChatBtn.setAttribute("aria-expanded", String(isOpen));
+    });
+    document.addEventListener("click", (e) => {
+      if (exportChatWrap && !exportChatWrap.contains(e.target)) closeExportMenu();
+    });
+  }
+  if (exportChatMdBtn) exportChatMdBtn.addEventListener("click", () => runChatExport("md"));
+  if (exportChatJsonBtn) exportChatJsonBtn.addEventListener("click", () => runChatExport("json"));
+
+  // Event delegation for Save/Copy buttons in code blocks + starter prompt cards
   chatContainer.addEventListener("click", async (e) => {
+    const saveBtn = e.target.closest(".save-code-btn");
+    if (saveBtn) {
+      const block = saveBtn.closest(".code-block");
+      const pre = block?.querySelector("pre");
+      if (!pre) return;
+      const lang = saveBtn.getAttribute("data-code-lang") || block.getAttribute("data-lang") || "text";
+      const ext = getSmartCodeExt(lang);
+      const blob = new Blob([pre.textContent || ""], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `snippet.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      saveBtn.textContent = "Saved!";
+      setTimeout(() => { saveBtn.textContent = "Save"; }, 1400);
+      return;
+    }
     const copyBtn = e.target.closest(".copy-btn");
     if (copyBtn) {
       const pre = copyBtn.closest(".code-block")?.querySelector("pre");

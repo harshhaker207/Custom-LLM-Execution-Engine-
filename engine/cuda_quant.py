@@ -50,6 +50,30 @@ _CHECK_LAST_ERR_FN = None
 _G_ARR = (ctypes.c_uint64 * 8)()
 _U_ARR = (ctypes.c_uint64 * 8)()
 _D_ARR = (ctypes.c_uint64 * 8)()
+_SMALL_M_PAD_BUFS = {}
+_DEQUANT_SCRATCH_BUFS = {}
+
+
+def _get_small_m_pad_buf(device: torch.device, tm: int, cols: int) -> torch.Tensor:
+    """Reusable contiguous FP16 padding buffer (up to 8 x max_cols) for small_m_gemm."""
+    need = 8 * cols
+    buf = _SMALL_M_PAD_BUFS.get(device)
+    if buf is None or buf.numel() < need:
+        buf = torch.zeros(need, dtype=torch.float16, device=device)
+        _SMALL_M_PAD_BUFS[device] = buf
+    return buf[: tm * cols].view(tm, cols)
+
+
+def _get_dequant_scratch(device: torch.device, shape: Tuple[int, ...]) -> torch.Tensor:
+    """Reusable contiguous FP16 dequant scratch buffer for immediate F.linear consumption."""
+    need = 1
+    for dim in shape:
+        need *= dim
+    buf = _DEQUANT_SCRATCH_BUFS.get(device)
+    if buf is None or buf.numel() < need:
+        buf = torch.empty(need, dtype=torch.float16, device=device)
+        _DEQUANT_SCRATCH_BUFS[device] = buf
+    return buf[:need].view(shape)
 
 
 class LayerAttnRouterArgs(ctypes.Structure):
@@ -361,18 +385,21 @@ def quant_linear(x: torch.Tensor, w_raw: torch.Tensor, info: GGUFTensorInfo, out
         # small_m_gemm_f16_kernel<TM> reads TM rows (2, 4, or 8) unconditionally; pad X when m < TM
         tm = 2 if m <= 2 else (4 if m <= 4 else 8)
         if m < tm:
-            x_in = torch.zeros((tm, cols), dtype=torch.float16, device=x_2d.device)
+            x_in = _get_small_m_pad_buf(x_2d.device, tm, cols)
             x_in[:m].copy_(x_2d)
+            x_in[m:tm].zero_()
         else:
             x_in = x_2d
         y = out.reshape(m, rows) if out is not None else torch.empty((m, rows), dtype=torch.float16, device=x_2d.device)
         _SMALL_M_FN(w_raw.data_ptr(), x_in.data_ptr(), y.data_ptr(), m, rows, cols, t, torch.cuda.current_stream().cuda_stream)
         return y.view(*orig_shape[:-1], rows)
 
-    w_fp16 = cuda_dequantize_f16(w_raw, info)
-    res = F.linear(x_2d, w_fp16)
-    del w_fp16
-    return res.view(*orig_shape[:-1], rows)
+    if x_2d.is_cuda and w_raw.is_cuda and t in _DEQUANT_FNS:
+        w_scratch = _get_dequant_scratch(w_raw.device, shape)
+        w_fp16 = cuda_dequantize_f16(w_raw, info, out=w_scratch)
+    else:
+        w_fp16 = cuda_dequantize_f16(w_raw, info)
+    return F.linear(x_2d, w_fp16).view(*orig_shape[:-1], rows)
 
 
 def qkv_gemv_f16(

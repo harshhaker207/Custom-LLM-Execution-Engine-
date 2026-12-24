@@ -1,4 +1,4 @@
-// Safe Markdown renderer: unclosed streaming fences, safe links only, blocks inline SVG image refs.
+// Safe Markdown renderer: tables, h1-h6, strikethrough, task lists, unclosed streaming fences, safe links, Save/Copy code actions.
 
 import { escapeHtml } from "./core.js";
 
@@ -9,8 +9,54 @@ function isBlockedSvgUrl(rawUrl) {
   return basePath.endsWith(".svg") || basePath.endsWith(".svgz");
 }
 
+function isTableSeparatorLine(line) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed.includes("-")) return false;
+  if (trimmed.includes("|")) {
+    return /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(trimmed) ||
+      /^\|\s*:?-{3,}:?\s*\|$/.test(trimmed);
+  }
+  return false;
+}
+
+function splitTableRow(line) {
+  let trimmed = String(line || "").trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function parseTableAlignments(sepLine) {
+  return splitTableRow(sepLine).map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return "";
+  });
+}
+
+function renderCodeBlock(rawLang, rawCode, stripTrailingNewline = true) {
+  const lang = escapeHtml(rawLang || "text");
+  const cleanCode = stripTrailingNewline ? String(rawCode || "").replace(/\n$/, "") : String(rawCode || "");
+  const code = escapeHtml(cleanCode);
+  return `
+      <div class="code-block" data-lang="${lang}">
+        <div class="code-header">
+          <span>${lang}</span>
+          <div class="code-header-actions">
+            <button class="code-act-btn save-code-btn" type="button" data-code-lang="${lang}" title="Save code snippet">Save</button>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+        </div>
+        <pre><code>${code}</code></pre>
+      </div>
+    `;
+}
+
 export function formatInline(escaped) {
-  // Inline code first using placeholders so bold/italic/links won't touch inside backticks
+  // Inline code first using placeholders so bold/italic/strike/links won't touch inside backticks
   const codes = [];
   let s = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
     const idx = codes.length;
@@ -40,6 +86,7 @@ export function formatInline(escaped) {
     return `\x00IM${idx}\x00`;
   });
 
+  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
@@ -75,11 +122,40 @@ export function renderMarkdownBlocks(text) {
       i++;
       continue;
     }
-    const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
+    const hMatch = line.match(/^(#{1,6})\s+(.*)$/);
     if (hMatch) {
       const lvl = hMatch[1].length;
       out.push(`<h${lvl}>${formatInline(hMatch[2])}</h${lvl}>`);
       i++;
+      continue;
+    }
+    // Markdown table
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const aligns = parseTableAlignments(lines[i + 1]);
+      i += 2;
+      const thead = headers.map((h, idx) => {
+        const alignAttr = aligns[idx] ? ` style="text-align:${aligns[idx]}"` : "";
+        return `<th${alignAttr}>${formatInline(h)}</th>`;
+      }).join("");
+      const bodyRows = [];
+      while (
+        i < lines.length &&
+        lines[i].includes("|") &&
+        !/^\s*$/.test(lines[i]) &&
+        !/^(#{1,6})\s+/.test(lines[i]) &&
+        !/^\s*---+\s*$/.test(lines[i])
+      ) {
+        const cells = splitTableRow(lines[i]);
+        const tds = headers.map((_, idx) => {
+          const alignAttr = aligns[idx] ? ` style="text-align:${aligns[idx]}"` : "";
+          return `<td${alignAttr}>${formatInline(cells[idx] ?? "")}</td>`;
+        }).join("");
+        bodyRows.push(`<tr>${tds}</tr>`);
+        i++;
+      }
+      const tbodyHtml = bodyRows.length > 0 ? `<tbody>${bodyRows.join("")}</tbody>` : "";
+      out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${thead}</tr></thead>${tbodyHtml}</table></div>`);
       continue;
     }
     if (/^&gt;\s?/.test(line)) {
@@ -93,11 +169,23 @@ export function renderMarkdownBlocks(text) {
     }
     if (/^\s*[-*]\s+/.test(line)) {
       const items = [];
+      let hasTask = false;
       while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        items.push(`<li>${formatInline(lines[i].replace(/^\s*[-*]\s+/, ""))}</li>`);
+        const body = lines[i].replace(/^\s*[-*]\s+/, "");
+        const taskMatch = body.match(/^\[([ xX])\]\s*(.*)$/);
+        if (taskMatch) {
+          hasTask = true;
+          const checked = taskMatch[1].toLowerCase() === "x";
+          items.push(
+            `<li class="md-task-item"><input type="checkbox" class="md-task-checkbox"${checked ? " checked" : ""} disabled /><span>${formatInline(taskMatch[2])}</span></li>`
+          );
+        } else {
+          items.push(`<li>${formatInline(body)}</li>`);
+        }
         i++;
       }
-      out.push(`<ul>${items.join("")}</ul>`);
+      const cls = hasTask ? ` class="md-task-list"` : "";
+      out.push(`<ul${cls}>${items.join("")}</ul>`);
       continue;
     }
     if (/^\s*\d+\.\s+/.test(line)) {
@@ -113,11 +201,12 @@ export function renderMarkdownBlocks(text) {
     while (
       i < lines.length &&
       !/^\s*$/.test(lines[i]) &&
-      !/^(#{1,3})\s+/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
       !/^\s*---+\s*$/.test(lines[i]) &&
       !/^&gt;\s?/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
     ) {
       para.push(formatInline(lines[i]));
       i++;
@@ -138,17 +227,7 @@ export function renderMarkdown(rawText) {
     if (match.index > lastIdx) {
       html += renderMarkdownBlocks(rawText.slice(lastIdx, match.index));
     }
-    const lang = escapeHtml(match[1] || "text");
-    const code = escapeHtml(match[2].replace(/\n$/, ""));
-    html += `
-      <div class="code-block">
-        <div class="code-header">
-          <span>${lang}</span>
-          <button class="copy-btn" type="button">Copy</button>
-        </div>
-        <pre><code>${code}</code></pre>
-      </div>
-    `;
+    html += renderCodeBlock(match[1], match[2], true);
     lastIdx = fenceRe.lastIndex;
   }
 
@@ -159,17 +238,7 @@ export function renderMarkdown(rawText) {
     if (openFence) {
       const before = rest.slice(0, openFence.index);
       if (before) html += renderMarkdownBlocks(before);
-      const lang = escapeHtml(openFence[1] || "text");
-      const code = escapeHtml(openFence[2]);
-      html += `
-        <div class="code-block">
-          <div class="code-header">
-            <span>${lang}</span>
-            <button class="copy-btn" type="button">Copy</button>
-          </div>
-          <pre><code>${code}</code></pre>
-        </div>
-      `;
+      html += renderCodeBlock(openFence[1], openFence[2], false);
     } else {
       html += renderMarkdownBlocks(rest);
     }

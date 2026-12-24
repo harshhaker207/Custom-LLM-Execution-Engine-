@@ -14,12 +14,38 @@ const DEFAULT_VOICE_SETTINGS = {
   voice_silence_ms: 1100,
 };
 
-const VAD_SPEECH_RMS = 0.025;
-const VAD_SILENCE_RMS = 0.015;
+const VAD_MIN_SPEECH_RMS = 0.022;
+const VAD_MAX_SPEECH_RMS = 0.08;
+const VAD_MIN_SILENCE_RMS = 0.012;
+const VAD_MAX_SILENCE_RMS = 0.05;
 const VAD_BARGE_IN_RMS = 0.06;
 const VAD_MIN_SPEECH_MS = 220;
 const VAD_BARGE_IN_HOLD_MS = 280;
+const VAD_NOISE_EMA_ALPHA = 0.04;
+const VAD_NOISE_FLOOR_INIT = 0.008;
+const VAD_NOISE_FLOOR_MIN = 0.002;
+const VAD_NOISE_FLOOR_MAX = 0.03;
 const MAX_RECORD_MS = 90000;
+const FIRST_CLAUSE_MIN_CHARS = 40;
+
+const EMOJI_SPEECH_MAP = [
+  [/[\u{1F602}\u{1F923}]/gu, " haha "],
+  [/\u{1F60A}/gu, " warm smile "],
+  [/\u2764\uFE0F?/gu, " love "],
+  [/\u{1F914}/gu, " hmm "],
+  [/[\u{1F622}\u{1F62D}]/gu, " sad "],
+  [/\u{1F621}/gu, " frustrated "],
+  [/\u{1F644}/gu, " sighs "],
+  [/\u{1F631}/gu, " oh no "],
+  [/\u{1F44D}/gu, " nice "],
+  [/\u{1F525}/gu, " awesome "],
+  [/[\u{1F389}\u{1F973}]/gu, " yay "],
+  [/\u{1F44B}/gu, " hey "],
+  [/\u{1F64F}/gu, " thanks "],
+  [/\u{1F480}/gu, " dead "],
+  [/\u{1F92F}/gu, " mind blown "],
+  [/\u{1F605}/gu, " awkward laugh "],
+];
 
 let voiceSettings = { ...DEFAULT_VOICE_SETTINGS };
 let callbacks = {
@@ -46,16 +72,19 @@ let speechDetected = false;
 let speechStartMs = 0;
 let silenceStartMs = 0;
 let bargeInStartMs = 0;
+let noiseFloorRms = VAD_NOISE_FLOOR_INIT;
 let maxRecordTimer = null;
 let discardNextRecording = false;
 
 let sttAbort = null;
 let ttsAbort = null;
+let prefetchedTts = null;
 let currentAudio = null;
 let currentAudioUrl = null;
 let isPlayingTts = false;
 let ttsQueue = [];
 let streamFinished = false;
+let isFirstTtsChunk = true;
 let sentenceBuffer = "";
 let assistantPreviewText = "";
 let fallbackNotified = false;
@@ -182,13 +211,18 @@ function detectRecorderFormat() {
 
 function stripMarkdownForSpeech(text) {
   if (!text) return "";
-  return String(text)
+  let cleaned = String(text)
     .replace(/```[\s\S]*?```/g, " Code block omitted. ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/^#{1,6}\s+/gm, "")
-    .replace(/[*_~]+/g, "")
+    .replace(/[*_~]+/g, "");
+  for (const [pattern, replacement] of EMOJI_SPEECH_MAP) {
+    cleaned = cleaned.replace(pattern, replacement);
+  }
+  return cleaned
+    .replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}\u200D\uFE0E\uFE0F]/gu, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -208,6 +242,7 @@ function extractSentences(buffer) {
     }
     if (candidate.length >= 12) {
       sentences.push(candidate);
+      isFirstTtsChunk = false;
       rest = after;
     } else if (after.length > 0 && sentences.length > 0) {
       sentences[sentences.length - 1] += " " + candidate;
@@ -220,9 +255,50 @@ function extractSentences(buffer) {
   const nlIdx = rest.indexOf("\n\n");
   if (nlIdx !== -1 && nlIdx >= 12) {
     sentences.push(rest.slice(0, nlIdx).trim());
+    isFirstTtsChunk = false;
     rest = rest.slice(nlIdx + 2);
   }
+  // For faster TTFA, split the very first chunk of a turn on a clause boundary once >= 40 chars
+  if (isFirstTtsChunk && sentences.length === 0 && rest.length >= FIRST_CLAUSE_MIN_CHARS) {
+    const clauseMatch = /^([\s\S]{40,}?[,;:])\s+([\s\S]*)$/.exec(rest);
+    if (clauseMatch) {
+      const clause = clauseMatch[1].trim();
+      if (clause.length >= FIRST_CLAUSE_MIN_CHARS) {
+        sentences.push(clause);
+        isFirstTtsChunk = false;
+        rest = clauseMatch[2];
+      }
+    }
+  }
   return { sentences, rest };
+}
+
+function getVadThresholds() {
+  const speechThreshold = Math.min(
+    VAD_MAX_SPEECH_RMS,
+    Math.max(VAD_MIN_SPEECH_RMS, noiseFloorRms * 2.8 + 0.008)
+  );
+  const silenceThreshold = Math.min(
+    VAD_MAX_SILENCE_RMS,
+    Math.max(VAD_MIN_SILENCE_RMS, noiseFloorRms * 1.6 + 0.004)
+  );
+  const bargeInThreshold = Math.min(
+    0.12,
+    Math.max(VAD_BARGE_IN_RMS, speechThreshold * 1.9)
+  );
+  return { speechThreshold, silenceThreshold, bargeInThreshold };
+}
+
+function sendServerVoiceCancel() {
+  try {
+    fetch("/api/voice/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }).catch(() => {});
+  } catch {
+    // Ignore cancel errors
+  }
 }
 
 function computeRms() {
@@ -388,7 +464,9 @@ async function transcribeBlob(blob, sessionAtStart) {
 
     assistantPreviewText = "";
     sentenceBuffer = "";
+    isFirstTtsChunk = true;
     streamFinished = false;
+    clearPrefetchedTts();
     setTranscriptPreview(text, "");
     setOverlayState("thinking", `Heard in ${Math.round(data.duration_ms || 0)} ms — thinking…`);
     callbacks.onSubmitTranscript(text);
@@ -401,7 +479,57 @@ async function transcribeBlob(blob, sessionAtStart) {
   }
 }
 
+function clearPrefetchedTts() {
+  if (prefetchedTts) {
+    try {
+      prefetchedTts.abortController.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    prefetchedTts = null;
+  }
+}
+
+function startTtsFetch(cleanText, sessionAtStart) {
+  const abortController = new AbortController();
+  const promise = (async () => {
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: cleanText,
+        backend: voiceSettings.voice_tts_backend,
+        voice: voiceSettings.voice_tts_voice,
+        speed: voiceSettings.voice_tts_speed,
+      }),
+      signal: abortController.signal,
+    });
+    const ctype = (res.headers.get("Content-Type") || "").toLowerCase();
+    if (res.ok && (ctype.includes("audio/") || ctype.includes("octet-stream"))) {
+      const usedBackend = res.headers.get("X-TTS-Backend") || voiceSettings.voice_tts_backend;
+      const blob = await res.blob();
+      return { ok: true, blob, usedBackend };
+    }
+    return { ok: false };
+  })();
+  promise.catch(() => {});
+  return { cleanText, sessionId: sessionAtStart, abortController, promise };
+}
+
+function maybePrefetchNextTts(sessionAtStart) {
+  if (prefetchedTts || !callActive || sessionAtStart !== callSessionId) return;
+  if (voiceSettings.voice_tts_backend === "browser") return;
+  while (ttsQueue.length > 0) {
+    const raw = ttsQueue.shift();
+    const clean = stripMarkdownForSpeech(raw);
+    if (!clean) continue;
+    prefetchedTts = startTtsFetch(clean, sessionAtStart);
+    break;
+  }
+}
+
 function stopCurrentPlayback() {
+  clearPrefetchedTts();
   if (ttsAbort) {
     ttsAbort.abort();
     ttsAbort = null;
@@ -462,7 +590,7 @@ function speakWithBrowser(text, sessionAtStart) {
 
 async function processTtsQueue() {
   if (isPlayingTts || !callActive) return;
-  if (ttsQueue.length === 0) {
+  if (!prefetchedTts && ttsQueue.length === 0) {
     if (streamFinished && callActive) {
       if (isMuted) {
         setOverlayState("muted", "Microphone muted — click Unmute to talk");
@@ -474,54 +602,56 @@ async function processTtsQueue() {
     return;
   }
 
-  const nextSentence = ttsQueue.shift();
-  const cleanText = stripMarkdownForSpeech(nextSentence);
-  if (!cleanText) {
-    processTtsQueue();
-    return;
+  const sessionAtStart = callSessionId;
+  let activeFetch = null;
+  let cleanText = "";
+
+  if (prefetchedTts && prefetchedTts.sessionId === sessionAtStart) {
+    activeFetch = prefetchedTts;
+    prefetchedTts = null;
+    cleanText = activeFetch.cleanText;
+  } else {
+    if (prefetchedTts) clearPrefetchedTts();
+    while (ttsQueue.length > 0) {
+      const nextSentence = ttsQueue.shift();
+      cleanText = stripMarkdownForSpeech(nextSentence);
+      if (cleanText) break;
+    }
+    if (!cleanText) {
+      processTtsQueue();
+      return;
+    }
   }
 
-  const sessionAtStart = callSessionId;
   isPlayingTts = true;
   if (callState !== "speaking") {
     setOverlayState("speaking", voiceSettings.voice_barge_in ? "Speaking — speak or tap Interrupt to barge in" : "Speaking…");
   }
 
-  // Stop recording while speaking if barge-in uses AnalyserNode energy detection directly
   try {
     const useBrowserOnly = voiceSettings.voice_tts_backend === "browser";
     if (useBrowserOnly) {
       await speakWithBrowser(cleanText, sessionAtStart);
     } else {
-      if (ttsAbort) ttsAbort.abort();
-      ttsAbort = new AbortController();
-      const res = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: cleanText,
-          backend: voiceSettings.voice_tts_backend,
-          voice: voiceSettings.voice_tts_voice,
-          speed: voiceSettings.voice_tts_speed,
-        }),
-        signal: ttsAbort.signal,
-      });
+      if (!activeFetch) {
+        activeFetch = startTtsFetch(cleanText, sessionAtStart);
+      }
+      ttsAbort = activeFetch.abortController;
+      const result = await activeFetch.promise;
+      if (ttsAbort === activeFetch.abortController) {
+        ttsAbort = null;
+      }
 
       if (!callActive || sessionAtStart !== callSessionId) {
         isPlayingTts = false;
         return;
       }
 
-      const ctype = (res.headers.get("Content-Type") || "").toLowerCase();
-      if (res.ok && (ctype.includes("audio/") || ctype.includes("octet-stream"))) {
-        const usedBackend = res.headers.get("X-TTS-Backend") || voiceSettings.voice_tts_backend;
-        setBackendBadge(String(usedBackend).toUpperCase());
-        const blob = await res.blob();
-        if (!callActive || sessionAtStart !== callSessionId) {
-          isPlayingTts = false;
-          return;
-        }
-        await playAudioBlob(blob, sessionAtStart);
+      if (result.ok) {
+        setBackendBadge(String(result.usedBackend).toUpperCase());
+        // Double-buffer: kick off /api/tts for sentence N+1 while sentence N plays
+        maybePrefetchNextTts(sessionAtStart);
+        await playAudioBlob(result.blob, sessionAtStart);
       } else {
         if (!fallbackNotified) {
           fallbackNotified = true;
@@ -531,6 +661,9 @@ async function processTtsQueue() {
       }
     }
   } catch (err) {
+    if (activeFetch && ttsAbort === activeFetch.abortController) {
+      ttsAbort = null;
+    }
     if (err && err.name === "AbortError") {
       isPlayingTts = false;
       return;
@@ -587,7 +720,11 @@ export function onAssistantToken(deltaText) {
   sentenceBuffer = rest;
   if (sentences.length > 0) {
     ttsQueue.push(...sentences);
-    processTtsQueue();
+    if (isPlayingTts) {
+      maybePrefetchNextTts(callSessionId);
+    } else {
+      processTtsQueue();
+    }
   }
 }
 
@@ -609,8 +746,12 @@ export function onAssistantDone(finalReply = "", stopped = false) {
     sentenceBuffer = "";
   }
 
-  if (ttsQueue.length > 0 || isPlayingTts) {
-    processTtsQueue();
+  if (ttsQueue.length > 0 || prefetchedTts || isPlayingTts) {
+    if (isPlayingTts) {
+      maybePrefetchNextTts(callSessionId);
+    } else {
+      processTtsQueue();
+    }
   } else if (isMuted) {
     setOverlayState("muted", "Microphone muted — click Unmute to talk");
   } else {
@@ -624,6 +765,7 @@ export function onAssistantError(message) {
   stopCurrentPlayback();
   ttsQueue = [];
   sentenceBuffer = "";
+  isFirstTtsChunk = true;
   streamFinished = true;
   setOverlayState("error", message || "Assistant error");
 }
@@ -640,27 +782,39 @@ function startVadLoop() {
     }
 
     const now = performance.now();
+    const { speechThreshold, silenceThreshold, bargeInThreshold } = getVadThresholds();
     if (callState === "listening" && isRecording && !isMuted && voiceSettings.voice_auto_send) {
-      if (rms >= VAD_SPEECH_RMS) {
+      if (rms >= speechThreshold) {
         if (!speechDetected) {
           speechStartMs = now;
           speechDetected = true;
         }
         silenceStartMs = 0;
-      } else if (speechDetected && rms < VAD_SILENCE_RMS) {
-        const spokeLongEnough = (now - speechStartMs) >= VAD_MIN_SPEECH_MS;
-        if (spokeLongEnough) {
-          if (!silenceStartMs) {
-            silenceStartMs = now;
-          } else if ((now - silenceStartMs) >= voiceSettings.voice_silence_ms) {
-            speechDetected = false;
-            silenceStartMs = 0;
-            stopRecordingAndSend();
+      } else {
+        if (!speechDetected) {
+          noiseFloorRms = Math.min(
+            VAD_NOISE_FLOOR_MAX,
+            Math.max(
+              VAD_NOISE_FLOOR_MIN,
+              noiseFloorRms * (1 - VAD_NOISE_EMA_ALPHA) + rms * VAD_NOISE_EMA_ALPHA
+            )
+          );
+        }
+        if (speechDetected && rms < silenceThreshold) {
+          const spokeLongEnough = (now - speechStartMs) >= VAD_MIN_SPEECH_MS;
+          if (spokeLongEnough) {
+            if (!silenceStartMs) {
+              silenceStartMs = now;
+            } else if ((now - silenceStartMs) >= voiceSettings.voice_silence_ms) {
+              speechDetected = false;
+              silenceStartMs = 0;
+              stopRecordingAndSend();
+            }
           }
         }
       }
     } else if (callState === "speaking" && !isMuted && voiceSettings.voice_barge_in) {
-      if (rms >= VAD_BARGE_IN_RMS) {
+      if (rms >= bargeInThreshold) {
         if (!bargeInStartMs) {
           bargeInStartMs = now;
         } else if ((now - bargeInStartMs) >= VAD_BARGE_IN_HOLD_MS) {
@@ -683,8 +837,10 @@ export function interruptSpeaking(resumeListening = true) {
   if (!callActive) return;
   callSessionId++;
   stopCurrentPlayback();
+  sendServerVoiceCancel();
   ttsQueue = [];
   sentenceBuffer = "";
+  isFirstTtsChunk = true;
   streamFinished = true;
   if (callbacks.isGenerating()) {
     callbacks.onStopGeneration();
@@ -726,6 +882,23 @@ export function toggleMute() {
       setOverlayState("listening", "Listening…");
       startRecording();
     }
+  }
+}
+
+function onCallKeyDown(e) {
+  if (!callActive) return;
+  if (e.code !== "Space" && e.key !== " ") return;
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  const active = document.activeElement;
+  const tag = (active && active.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (active && active.isContentEditable) return;
+
+  e.preventDefault();
+  if (callState === "listening" && isRecording) {
+    stopRecordingAndSend();
+  } else if (callState === "speaking" || callState === "thinking" || isPlayingTts || callbacks.isGenerating()) {
+    interruptSpeaking(true);
   }
 }
 
@@ -789,6 +962,10 @@ export async function startCall() {
 
   callActive = true;
   callSessionId++;
+  noiseFloorRms = VAD_NOISE_FLOOR_INIT;
+  isFirstTtsChunk = true;
+  window.removeEventListener("keydown", onCallKeyDown);
+  window.addEventListener("keydown", onCallKeyDown);
   const fmt = detectRecorderFormat();
   chosenMimeType = fmt.mimeType;
   chosenExt = fmt.ext;
@@ -821,8 +998,11 @@ export function hangUp() {
   streamFinished = true;
   ttsQueue = [];
   sentenceBuffer = "";
+  isFirstTtsChunk = true;
   assistantPreviewText = "";
+  noiseFloorRms = VAD_NOISE_FLOOR_INIT;
   resumeAfterStt = false;
+  window.removeEventListener("keydown", onCallKeyDown);
 
   if (vadRafId) {
     cancelAnimationFrame(vadRafId);
@@ -834,6 +1014,7 @@ export function hangUp() {
     sttAbort = null;
   }
   stopCurrentPlayback();
+  sendServerVoiceCancel();
 
   if (mediaStream) {
     mediaStream.getTracks().forEach((t) => {

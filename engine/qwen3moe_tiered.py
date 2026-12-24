@@ -9,6 +9,7 @@ on 8 GB VRAM + 15.5 GB RAM systems via:
 - Fused CUDA K-Quant GEMV, Small-M GEMM, Fused QKV, QK-Norm+RoPE, and K-Expert MoE kernels (`quant_kernels_v5.dll`).
 """
 
+import math
 import time
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from engine.cpu_quant import cpu_moe_batch_f16, cpu_parallel_pread, has_cpu_avx2
+from engine.expert_pack import ExpertPackReader, try_open_epack
 from engine.cuda_quant import (
     LayerAttnRouterArgs,
     cuda_dequantize_f16,
@@ -33,7 +35,7 @@ from engine.cuda_quant import (
     quant_linear,
 )
 from engine.gguf_loader import GGML_TYPE_F32, GGUFMmapFile, GGUFTensorInfo, dequantize_tensor
-from engine.shared_utils import ChunkedKVCache, fast_sample_token, rms_norm, sdpa_gqa
+from engine.shared_utils import ChunkedKVCache, QuantizedKVCache, fast_sample_token, rms_norm, sdpa_gqa
 
 
 Qwen3KVCache = ChunkedKVCache
@@ -141,6 +143,9 @@ class Qwen3ExpertTierStore:
             max(s[2] for s in self.layer_sigs),
         )
         self._gguf_path_str = str(gf.path)
+        self._epack: Optional[ExpertPackReader] = try_open_epack(gf.path, cfg.num_layers, cfg.num_experts)
+        if self._epack is not None:
+            print(f"[TierStore] Using contiguous EPACK: {self._epack.path.name} (1-seek Cold reads enabled!)")
         self._layer_base_offsets: List[Tuple[int, int, int, int, int, int]] = []
         for l in range(cfg.num_layers):
             tg = gf.tensors[f"blk.{l}.ffn_gate_exps.weight"]
@@ -180,9 +185,13 @@ class Qwen3ExpertTierStore:
             tuple(torch.empty(sz, dtype=torch.uint8, device=self.device) for sz in self.max_sig)
             for _ in range(max(1, cfg.top_k))
         ]
-        self._transient_prefill_slot: ExpertRawTriple = tuple(
-            torch.empty(sz, dtype=torch.uint8, device=self.device) for sz in self.max_sig
-        )
+        self._transient_prefill_slots: List[ExpertRawTriple] = [
+            tuple(torch.empty(sz, dtype=torch.uint8, device=self.device) for sz in self.max_sig)
+            for _ in range(2)
+        ]
+        self._transient_prefill_events: List[Optional[torch.cuda.Event]] = [None, None]
+        self._transient_prefill_cursor = 0
+        self._transient_prefill_slot: ExpertRawTriple = self._transient_prefill_slots[0]
 
         # Dedicated 2-bank non-evicting Lookahead Scratch Ring (allocated ONLY when enable_lookahead=True)
         self._lookahead_slot_count = max(1, min(4, lookahead_k)) if enable_lookahead else 0
@@ -317,6 +326,16 @@ class Qwen3ExpertTierStore:
         return None
 
     def _read_cold_cpu(self, lid: int, eid: int) -> ExpertRawTriple:
+        if self._epack is not None:
+            off, total, _, _, _ = self._epack.expert_span(lid, eid)
+            g_t, u_t, d_t = self._alloc_or_reuse_cpu_slot(lid)
+            if cpu_parallel_pread(self._epack.path_str, [(off, total, g_t.data_ptr())]):
+                return (g_t, u_t, d_t)
+            gb, ub, db = self._epack.read_expert_bytes(lid, eid)
+            g_t.copy_(torch.frombuffer(bytearray(gb), dtype=torch.uint8))
+            u_t.copy_(torch.frombuffer(bytearray(ub), dtype=torch.uint8))
+            d_t.copy_(torch.frombuffer(bytearray(db), dtype=torch.uint8))
+            return (g_t, u_t, d_t)
         return (
             self.gf.read_expert_slice_bytes(f"blk.{lid}.ffn_gate_exps.weight", eid, pin_memory=False),
             self.gf.read_expert_slice_bytes(f"blk.{lid}.ffn_up_exps.weight", eid, pin_memory=False),
@@ -357,7 +376,7 @@ class Qwen3ExpertTierStore:
             if key in protected:
                 continue
             age = max(1, now_step - self.last_step[key])
-            score = (self.access_freq[key] + 1.0) / (age ** 0.7)
+            score = (self.access_freq[key] + 1.0) / math.sqrt(age)
             if score < best_score:
                 best_score = score
                 best_victim = key
@@ -377,7 +396,9 @@ class Qwen3ExpertTierStore:
         bucket = self._free_cpu_slots[sig]
         if bucket:
             return bucket.pop()
-        return tuple(torch.empty(sz, dtype=torch.uint8) for sz in sig)
+        g_b, u_b, d_b = sig
+        buf = torch.empty(g_b + u_b + d_b, dtype=torch.uint8)
+        return (buf[:g_b], buf[g_b : g_b + u_b], buf[g_b + u_b :])
 
     def _release_cpu_slot(self, lid: int, cpu_w: ExpertRawTriple):
         bucket = self._free_cpu_slots[self.layer_sigs[lid]]
@@ -478,18 +499,35 @@ class Qwen3ExpertTierStore:
         self._lookahead_map[key] = (dst_view, dma_ev)
 
     def _read_cold_batch_cpu(self, keys: List[ExpertKey]) -> List[ExpertRawTriple]:
-        """Reads N (layer_idx, expert_idx) experts concurrently via C++ parallel Win32 pread."""
+        """Reads N (layer_idx, expert_idx) experts concurrently via C++ parallel Win32 pread.
+        Uses 1 contiguous sequential read per expert when `<model>.epack` is present."""
         if not keys:
             return []
         triples: List[ExpertRawTriple] = []
         reads: List[Tuple[int, int, int]] = []
-        for lid, eid in keys:
-            bg, sg, bu, su, bd, sd = self._layer_base_offsets[lid]
-            g_t, u_t, d_t = self._alloc_or_reuse_cpu_slot(lid)
-            triples.append((g_t, u_t, d_t))
-            reads.append((bg + eid * sg, sg, g_t.data_ptr()))
-            reads.append((bu + eid * su, su, u_t.data_ptr()))
-            reads.append((bd + eid * sd, sd, d_t.data_ptr()))
+        if self._epack is not None:
+            for lid, eid in keys:
+                off, total, _, _, _ = self._epack.expert_span(lid, eid)
+                g_t, u_t, d_t = self._alloc_or_reuse_cpu_slot(lid)
+                triples.append((g_t, u_t, d_t))
+                reads.append((off, total, g_t.data_ptr()))
+            if cpu_parallel_pread(self._epack.path_str, reads):
+                return triples
+            reads.clear()
+            for idx, (lid, eid) in enumerate(keys):
+                bg, sg, bu, su, bd, sd = self._layer_base_offsets[lid]
+                g_t, u_t, d_t = triples[idx]
+                reads.append((bg + eid * sg, sg, g_t.data_ptr()))
+                reads.append((bu + eid * su, su, u_t.data_ptr()))
+                reads.append((bd + eid * sd, sd, d_t.data_ptr()))
+        else:
+            for lid, eid in keys:
+                bg, sg, bu, su, bd, sd = self._layer_base_offsets[lid]
+                g_t, u_t, d_t = self._alloc_or_reuse_cpu_slot(lid)
+                triples.append((g_t, u_t, d_t))
+                reads.append((bg + eid * sg, sg, g_t.data_ptr()))
+                reads.append((bu + eid * su, su, u_t.data_ptr()))
+                reads.append((bd + eid * sd, sd, d_t.data_ptr()))
         if not cpu_parallel_pread(self._gguf_path_str, reads):
             for idx, (lid, eid) in enumerate(keys):
                 g_t, u_t, d_t = triples[idx]
@@ -513,7 +551,9 @@ class Qwen3ExpertTierStore:
         warm_triples: List[ExpertRawTriple] = []
         cold_slots: List[int] = []
         cold_eids: List[int] = []
-        protected = {(layer_idx, e) for e in eids}
+        protected = None
+        warm_promotions = 0
+        _max_warm_promotions = 2
 
         for k_slot, eid in enumerate(eids):
             key = (layer_idx, eid)
@@ -532,15 +572,21 @@ class Qwen3ExpertTierStore:
             if key in self.warm_pool:
                 self.stats["warm_hits"] += 1
                 freq = self.access_freq[key]
-                promote = len(self.hot_pool) < self.hot_capacity
-                if not promote and freq >= 4 and self.hot_capacity > 0 and self.hot_pool:
-                    victim = self._select_victim(self.hot_pool, protected)
-                    v_age = max(1, self.step_counter - self.last_step[victim])
-                    v_score = (self.access_freq[victim] + 1.0) / (v_age ** 0.7)
-                    if (freq + 1.0) > v_score:
-                        promote = True
+                promote = False
+                if warm_promotions < _max_warm_promotions:
+                    promote = len(self.hot_pool) < self.hot_capacity
+                    if not promote and freq >= 4 and self.hot_capacity > 0 and self.hot_pool:
+                        if protected is None:
+                            protected = {(layer_idx, e) for e in eids}
+                        victim = self._select_victim(self.hot_pool, protected)
+                        v_age = max(1, self.step_counter - self.last_step[victim])
+                        v_score = (self.access_freq[victim] + 1.0) / math.sqrt(v_age)
+                        if (freq + 1.0) > v_score:
+                            promote = True
                 if promote:
                     if len(self.hot_pool) >= self.hot_capacity:
+                        if protected is None:
+                            protected = {(layer_idx, e) for e in eids}
                         self._ensure_hot_capacity(protected)
                     raw_cpu = self.warm_pool.pop(key)
                     gpu_slot = self._alloc_or_reuse_gpu_slot(layer_idx)
@@ -549,6 +595,7 @@ class Qwen3ExpertTierStore:
                     self.hot_pool[key] = gpu_slot
                     hot_slots.append(k_slot)
                     hot_triples.append(gpu_slot)
+                    warm_promotions += 1
                 else:
                     self.warm_pool.move_to_end(key)
                     self.stats["cpu_warm_hits"] += 1
@@ -598,13 +645,14 @@ class Qwen3ExpertTierStore:
         hot_slots, hot_triples, warm_slots, warm_triples, cold_slots, cold_eids = (
             self.classify_and_acquire_hot_decode(layer_idx, eids)
         )
-        cpu_slots = list(warm_slots)
-        cpu_triples = list(warm_triples)
         if cold_eids:
             cold_triples = self.finish_cold_reads_decode(layer_idx, eids, cold_eids)
-            cpu_slots.extend(cold_slots)
-            cpu_triples.extend(cold_triples)
-        return hot_slots, hot_triples, cpu_slots, cpu_triples
+            if warm_slots:
+                warm_slots.extend(cold_slots)
+                warm_triples.extend(cold_triples)
+                return hot_slots, hot_triples, warm_slots, warm_triples
+            return hot_slots, hot_triples, cold_slots, cold_triples
+        return hot_slots, hot_triples, warm_slots, warm_triples
 
     def acquire_expert(
         self,
@@ -844,6 +892,12 @@ class Qwen3MoeTieredModel:
         self.inv_freq = 1.0 / (
             self.cfg.rope_theta ** (torch.arange(0, self.cfg.head_dim, 2, dtype=torch.float32, device=self.device) / self.cfg.head_dim)
         )
+        # Precompute RoPE cos/sin table once (eliminates 4 kernel launches per decode token!)
+        self._rope_max_pos = 16384
+        _pos = torch.arange(self._rope_max_pos, dtype=torch.float32, device=self.device)
+        _freqs = torch.outer(_pos, self.inv_freq)
+        self._rope_cos = _freqs.cos().to(self.dtype).unsqueeze(0).unsqueeze(0).contiguous()
+        self._rope_sin = _freqs.sin().to(self.dtype).unsqueeze(0).unsqueeze(0).contiguous()
 
         # Shared Output Head + Norm pinned in Hot VRAM
         print(f"[Qwen3-30B] Loading Shared Trunk (48 Attention layers, Routers, Output Head) to {self.device.upper()}...")
@@ -888,7 +942,9 @@ class Qwen3MoeTieredModel:
         # Reusable GPU & Pinned CPU scratch buffers for Zero-Alloc Decode & Hybrid GPU+CPU AVX2
         self._scratch_act = torch.empty((self.cfg.top_k, self.cfg.expert_ffn_dim), dtype=self.dtype, device=self.device)
         self._moe_out = torch.empty((1, self.cfg.hidden_size), dtype=self.dtype, device=self.device)
+        self._moe_out_3d = self._moe_out.view(1, 1, self.cfg.hidden_size)
         self._norm_buf = torch.empty((1, 1, self.cfg.hidden_size), dtype=self.dtype, device=self.device)
+        self._x_flat_buf = self._norm_buf.view(1, self.cfg.hidden_size)
         self._seen_mask = torch.zeros(self.cfg.vocab_size, dtype=torch.bool, device=self.device)
         if self.is_cuda:
             self._emb_pin = torch.empty(self._emb_row_bytes, dtype=torch.uint8).pin_memory()
@@ -1014,7 +1070,13 @@ class Qwen3MoeTieredModel:
         return emb.unsqueeze(0)
 
     def _compute_rope(self, past_len: int, seq_len: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        pos = torch.arange(past_len, past_len + seq_len, dtype=torch.float32, device=self.device)
+        end = past_len + seq_len
+        if end <= self._rope_max_pos:
+            return (
+                self._rope_cos[:, :, past_len:end, :],
+                self._rope_sin[:, :, past_len:end, :],
+            )
+        pos = torch.arange(past_len, end, dtype=torch.float32, device=self.device)
         freqs = torch.outer(pos, self.inv_freq)
         cos = freqs.cos().to(self.dtype).unsqueeze(0).unsqueeze(0)
         sin = freqs.sin().to(self.dtype).unsqueeze(0).unsqueeze(0)
@@ -1056,7 +1118,7 @@ class Qwen3MoeTieredModel:
                     cuda_layer_attn_and_router_f16(a)
                     kv_cache.seq_lens[l] = cur_len + 1
                     residual = self._res_buf
-                    x_flat = self._norm_buf.view(1, self.cfg.hidden_size)
+                    x_flat = self._x_flat_buf
                     eids = self._router_idx_pin.tolist()
                     router_w_gpu = self._router_w_gpu
                     router_w_host = self._router_w_pin
@@ -1168,12 +1230,19 @@ class Qwen3MoeTieredModel:
                                 slot_map=slot_map,
                             )
                         w_all = router_w_host.tolist() if router_w_host is not None else router_w_gpu.tolist()
-                        cpu_slots = list(warm_slots)
-                        cpu_triples = list(warm_triples)
                         if cold_eids:
                             cold_triples = self.store.finish_cold_reads_decode(l, eids, cold_eids)
-                            cpu_slots.extend(cold_slots)
-                            cpu_triples.extend(cold_triples)
+                            if warm_slots:
+                                warm_slots.extend(cold_slots)
+                                warm_triples.extend(cold_triples)
+                                cpu_slots = warm_slots
+                                cpu_triples = warm_triples
+                            else:
+                                cpu_slots = cold_slots
+                                cpu_triples = cold_triples
+                        else:
+                            cpu_slots = warm_slots
+                            cpu_triples = warm_triples
                         cpu_w = [w_all[s_idx] for s_idx in cpu_slots]
                         cpu_moe_batch_f16(
                             cpu_triples,
@@ -1221,7 +1290,8 @@ class Qwen3MoeTieredModel:
                     self.store.record_and_prefetch(l, prev_experts, eids, is_decode=True)
                 prev_experts = eids
                 if self.is_cuda:
-                    torch.add(residual, moe_out.view(1, 1, self.cfg.hidden_size), out=self._emb_out)
+                    moe_3d = self._moe_out_3d if moe_out is self._moe_out else moe_out.view(1, 1, self.cfg.hidden_size)
+                    torch.add(residual, moe_3d, out=self._emb_out)
                     hidden = self._emb_out
                 else:
                     hidden = residual + moe_out.view(1, seq_len, self.cfg.hidden_size)
@@ -1262,20 +1332,97 @@ class Qwen3MoeTieredModel:
                 counts_list = counts.tolist()
                 prev_experts = uniq_list
 
+                # Partition segments so Hot VRAM experts launch on GPU BEFORE blocking on Cold SSD reads
+                hot_segs = []
+                other_segs = []
+                prefill_cold_keys = []
                 offset = 0
                 for eid, cnt in zip(uniq_list, counts_list):
-                    seg_tok = tok_order[offset : offset + cnt]
-                    seg_k = k_order[offset : offset + cnt]
+                    seg = (eid, offset, cnt)
                     offset += cnt
+                    key = (l, eid)
+                    if key in self.store.hot_pool:
+                        hot_segs.append(seg)
+                    else:
+                        other_segs.append(seg)
+                        if key not in self.store.warm_pool:
+                            prefill_cold_keys.append(key)
 
-                    g_raw, u_raw, d_raw = self.store.acquire_expert(
-                        l, eid, protected_eids=uniq_list, is_prefill=True
-                    )
+                # 1. Launch all Hot VRAM experts immediately (GPU executes while CPU reads Cold SSD!)
+                for eid, seg_off, cnt in hot_segs:
+                    seg_tok = tok_order[seg_off : seg_off + cnt]
+                    seg_k = k_order[seg_off : seg_off + cnt]
+                    key = (l, eid)
+                    self.store.step_counter += 1
+                    self.store.access_freq[key] += 1
+                    self.store.last_step[key] = self.store.step_counter
+                    self.store.turn_activations[key] += 1
+                    self.store.stats["hot_hits"] += 1
+                    self.store.hot_pool.move_to_end(key)
+                    g_raw, u_raw, d_raw = self.store.hot_pool[key]
                     x_e = x_flat[seg_tok]
                     act = F.silu(quant_linear(x_e, g_raw, gate_info)) * quant_linear(x_e, u_raw, up_info)
                     e_out = quant_linear(act, d_raw, down_info)
                     scale = topk_w_fp[seg_tok, seg_k].unsqueeze(-1)
                     moe_out.index_add_(0, seg_tok, (e_out * scale).to(x_flat.dtype))
+
+                # 2. Batch-read all Cold missing experts concurrently via Win32 IOPool (and 1-seek EPACK if present)
+                prefill_cold_map: Dict[int, ExpertRawTriple] = {}
+                if prefill_cold_keys:
+                    cold_batch = self.store._read_cold_batch_cpu(prefill_cold_keys)
+                    for (_, c_eid), triple in zip(prefill_cold_keys, cold_batch):
+                        prefill_cold_map[c_eid] = triple
+
+                # 3. Execute Warm & Cold experts using 2-slot double-buffered transient prefill ring
+                pf_stream = self.store.prefetch_stream
+                cur_compute_stream = torch.cuda.current_stream() if self.is_cuda else None
+                sg, su, sd = self.store.layer_sigs[l]
+                for eid, seg_off, cnt in other_segs:
+                    seg_tok = tok_order[seg_off : seg_off + cnt]
+                    seg_k = k_order[seg_off : seg_off + cnt]
+
+                    p_idx = -1
+                    if eid in prefill_cold_map:
+                        self.store.step_counter += 1
+                        self.store.access_freq[(l, eid)] += 1
+                        self.store.last_step[(l, eid)] = self.store.step_counter
+                        self.store.turn_activations[(l, eid)] += 1
+                        self.store.stats["cold_misses"] += 1
+                        raw_cpu = prefill_cold_map[eid]
+                        if self.is_cuda:
+                            p_idx = self.store._transient_prefill_cursor & 1
+                            self.store._transient_prefill_cursor += 1
+                            prev_ev = self.store._transient_prefill_events[p_idx]
+                            tg, tu, td = self.store._transient_prefill_slots[p_idx]
+                            dst = (tg[:sg], tu[:su], td[:sd])
+                            if pf_stream is not None:
+                                if prev_ev is not None:
+                                    pf_stream.wait_event(prev_ev)
+                                dma_ev = self.store._stream_into_gpu_slot(l, eid, dst, src_cpu=raw_cpu, stream=pf_stream)
+                                if dma_ev is not None:
+                                    cur_compute_stream.wait_event(dma_ev)
+                            else:
+                                self.store._stream_into_gpu_slot(l, eid, dst, src_cpu=raw_cpu, stream=None)
+                            g_raw, u_raw, d_raw = dst
+                        else:
+                            g_raw, u_raw, d_raw = raw_cpu
+                    else:
+                        g_raw, u_raw, d_raw = self.store.acquire_expert(
+                            l, eid, protected_eids=uniq_list, is_prefill=True
+                        )
+                    x_e = x_flat[seg_tok]
+                    act = F.silu(quant_linear(x_e, g_raw, gate_info)) * quant_linear(x_e, u_raw, up_info)
+                    e_out = quant_linear(act, d_raw, down_info)
+                    scale = topk_w_fp[seg_tok, seg_k].unsqueeze(-1)
+                    moe_out.index_add_(0, seg_tok, (e_out * scale).to(x_flat.dtype))
+                    if p_idx >= 0 and pf_stream is not None:
+                        done_ev = torch.cuda.Event()
+                        done_ev.record(cur_compute_stream)
+                        self.store._transient_prefill_events[p_idx] = done_ev
+
+                if prefill_cold_map:
+                    for triple in prefill_cold_map.values():
+                        self.store._release_cpu_slot(l, triple)
 
                 hidden = residual + moe_out.view(1, seq_len, self.cfg.hidden_size)
 
